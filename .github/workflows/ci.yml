@@ -44,11 +44,47 @@ jobs:
           node-version: '24.22.3'
           registry-url: https://registry.npmjs.org/
           package-manager-cache: false
-      - name: Set release version from the triggering tag
+      - name: Validate release notes and set version from the triggering tag
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-        run: node .github/scripts/set-release-version.ts
+        run: |
+          node .github/scripts/release-notes.ts > /dev/null
+          node .github/scripts/set-release-version.ts
       - name: Publish to npm via Trusted Publishing
         run: |
           archive=$(npm pack --ignore-scripts)
+          tar -tzf "$archive" package/CHANGELOG.md
           npm publish "./$archive" --access public --ignore-scripts --registry=https://registry.npmjs.org/
+
+  release:
+    name: Create GitHub Release
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Prepare release notes and verify the tag
+        run: |
+          node .github/scripts/release-notes.ts > "$RUNNER_TEMP/release-notes.md"
+          git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
+          if [ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$(git rev-parse HEAD)" ]; then
+            echo "Release tag $RELEASE_TAG no longer points to the checked-out commit." >&2
+            exit 1
+          fi
+      - name: Create GitHub Release from the changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag
+          --title "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md"

@@ -10,6 +10,7 @@
   },
   "keywords": ["pi-package", "aft", "herdr"],
   "files": [
+    "CHANGELOG.md",
     "extensions/index.ts",
     "extensions/config.ts",
     "extensions/activity-tracker.ts",

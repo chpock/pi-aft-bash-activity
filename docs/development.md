@@ -25,6 +25,10 @@ The tests cover configuration, background handoffs, reload recovery, the widget,
 
 The repository keeps the package version in `package.json` at `0.0.0`. Loading from a checkout leaves that version unchanged, even when the checkout is at a release tag.
 
+Add user-visible changes under `## [Unreleased]` in `CHANGELOG.md`. Before tagging a release, move its entries under `## [X.Y.Z]` and commit them. Use `###` for subsections: a line beginning with `## ` starts a new section in Pi's changelog reader.
+
+The release workflow requires a nonempty section for the tag. After publishing to npm, it uses that section as the GitHub Release description. If npm publishing succeeds but GitHub Release creation fails, rerun only the failed job.
+
 ## How the tracker talks to AFT
 
 [AFT issue #934](https://github.com/cortexkit/aft/issues/934) proposed publishing structured background Bash lifecycle events on Pi's extension bus. AFT closed it as **not planned**. The [maintainer's response](https://github.com/cortexkit/aft/issues/934#issuecomment-7253411504) explains the policy: a hook used only by one host's plugins would become a compatibility contract for that host. The response acknowledges that Herdr can still announce completion while an AFT command runs. Without that hook, this extension tracks activity locally and offers it to Herdr and other consumers.
