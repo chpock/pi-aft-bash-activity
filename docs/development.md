@@ -21,6 +21,10 @@ npm pack --dry-run
 
 The tests cover configuration, background handoffs, reload recovery, the widget, the activity event contract, Herdr bridge forwarding, and diagnostics. They use a small Pi API fixture and temporary configuration directories. They do not load your Pi settings or require AFT, Herdr, or a model. The pack preview lists the files npm would distribute, including the guides and the optional bridge.
 
+## Versioning
+
+The repository keeps the package version in `package.json` at `0.0.0`. Loading from a checkout leaves that version unchanged, even when the checkout is at a release tag.
+
 ## How the tracker talks to AFT
 
 [AFT issue #934](https://github.com/cortexkit/aft/issues/934) proposed publishing structured background Bash lifecycle events on Pi's extension bus. AFT closed it as **not planned**. The [maintainer's response](https://github.com/cortexkit/aft/issues/934#issuecomment-7253411504) explains the policy: a hook used only by one host's plugins would become a compatibility contract for that host. The response acknowledges that Herdr can still announce completion while an AFT command runs. Without that hook, this extension tracks activity locally and offers it to Herdr and other consumers.

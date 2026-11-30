@@ -1,6 +1,6 @@
 {
   "name": "pi-aft-bash-activity",
-  "version": "0.1.0",
+  "version": "0.0.0",
   "description": "Track AFT background Bash activity in Pi and emit session-local activity events",
   "license": "MIT",
   "type": "module",
