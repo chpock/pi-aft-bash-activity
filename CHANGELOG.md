@@ -6,6 +6,10 @@
 
 - Show `<no description>` for tasks without a description and keep their commands on a separate line in the widget.
 
+### Fixed
+
+- Remove finished tasks from the widget and update background activity without waiting for Pi to become idle.
+
 ## [0.1.0]
 
 ### Added

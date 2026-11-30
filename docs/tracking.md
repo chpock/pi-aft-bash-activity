@@ -30,7 +30,7 @@ The spinner and clock update locally while Pi is busy or idle. They do not query
 
 ## When does a row disappear?
 
-Every four seconds the extension checks which task IDs are due for a status update. It calls AFT's `bash_status` only while Pi is idle, one request at a time. The timer stops when there are no tracked tasks or recovery candidates it can check. A quick task can remain on screen after it exits, until the first check. AFT delivers its usual completion reminder independently of the widget.
+Every four seconds the extension checks which tracked tasks are due for a status update, even while Pi is busy. It calls AFT's `bash_status` one request at a time. A task can remain on screen after it exits until AFT confirms its terminal status. The timer stops when there are no tracked tasks or recovery candidates it can check. AFT delivers its usual completion reminder independently of the widget.
 
 A terminal status removes the task. `fate_unknown` is a terminal status too: AFT lost track of the task, so the extension removes it and reports that it may still be running.
 
@@ -42,9 +42,9 @@ Tracking errors appear inline as `Error: [pi-aft-bash-activity]` with a UTC time
 
 Before a reload, the extension keeps a one-use snapshot in memory for the same Pi session and working directory. It rechecks those task IDs with AFT. If the snapshot is missing, the branch changed or hasn't been checked, or a previous history scan was interrupted, the extension also reads up to **200 entries** from the tip of the current branch. Switching branches with `/tree` invalidates the previous scan. This fallback can find a task launched while the extension was disabled. A Pi restart loses the snapshot but can still use the reopened session's history.
 
-The extension walks Pi's indexed entries in short slices and matches structured Bash results to their original calls. It checks each distinct task ID with the same `bash_status` call as normal polling, yielding between requests while Pi is idle. Each confirmed live task counts toward activity immediately and appears in the widget if its command is known. The extension does not wait for all checks to finish.
+The extension walks Pi's indexed entries in short slices and matches structured Bash results to their original calls. It starts checks for unconfirmed tasks only while Pi is idle. Those checks use the same `bash_status` call as normal polling and yield between requests. Each confirmed live task counts toward activity immediately and appears in the widget if its command is known. The extension does not wait for all checks to finish.
 
-IDs still awaiting confirmation do not appear in the widget or count toward activity events. Recovery retries an inconclusive status for up to a minute of uncertainty, subject to the same expiry checks. If `bash_status` is unavailable, recovery waits without polling.
+IDs still awaiting confirmation do not appear in the widget or count toward activity events. The same one-minute uncertainty limit applies, but an unconfirmed ID expires only at a check while Pi is idle. If `bash_status` is unavailable, recovery waits without polling.
 
 The history search can miss older tasks, tasks on another branch, or results that Pi did not record with a task ID. If the result is in the search window but the original command is not, the task can count toward activity without a widget row. A task restored from history uses Pi's recorded result time for its clock. Recovery does not guarantee that AFT will send the session a completion reminder.
 

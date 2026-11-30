@@ -562,9 +562,9 @@ test("widget freezes uncertain time, resumes from the same handoff on recovery, 
   assert.deepEqual(session.emitted.map(({ data }) => data), [{ active: true }, { active: false }]);
 });
 
-test("busy Pi shows independent elapsed times starting at each task handoff without polling", async (t) => {
+test("busy Pi shows independent elapsed times while AFT reports the tasks are running", async (t) => {
   const clock = controlClock(t);
-  const session = startSession(t);
+  const session = startSession(t, { initialStatuses: new Map([[first, running], [second, running]]) });
   await clock.advance(8_000);
   session.bashResult({ task_id: first }, { command: "first command" });
   assert.match(session.lines().join("\n"), /0s  <no description>\n   └─ first command$/m);
@@ -580,7 +580,33 @@ test("busy Pi shows independent elapsed times starting at each task handoff with
   await clock.advance(3_600_000);
   assert.match(session.lines().join("\n"), /1h 01m 05s  <no description>\n│  └─ first command$/m);
   assert.match(session.lines().join("\n"), /1h 01m 00s  <no description>\n   └─ second command$/m);
-  assert.deepEqual(session.statusCalls, []);
+  assert.deepEqual(session.statusCalls.slice(0, 3), [first, first, second]);
+});
+
+test("busy Pi removes completed tasks promptly and releases activity only when the last one leaves", async (t) => {
+  const clock = controlClock(t);
+  const session = startSession(t, { initialStatuses: new Map([[first, running], [second, running]]) });
+  session.bashResult({ task_id: first }, { command: "first command" });
+  session.bashResult({ task_id: second }, { command: "second command" });
+  assert.equal(session.lines().length, 5);
+
+  session.statuses.set(first, completed);
+  await clock.advance(4_000);
+  assert.deepEqual(session.statusCalls, [first, second]);
+  assert.equal(session.lines().length, 3);
+  assert.equal(session.lines()[2], "   └─ second command");
+  assert.deepEqual(session.emitted.map(({ data }) => data), [{ active: true }]);
+
+  session.statuses.set(second, completed);
+  await clock.advance(4_000);
+  assert.deepEqual(session.statusCalls, [first, second, second]);
+  assert.deepEqual(session.lines(), []);
+  assert.deepEqual(session.emitted.map(({ data }) => data), [{ active: true }, { active: false }]);
+  session.setIdle(true);
+  session.settled();
+  await clock.advance(4_000);
+  assert.equal(session.statusCalls.length, 3);
+  assert.equal(session.emitted.length, 2);
 });
 
 test("widget uses theme roles for the tree, text, and status without changing line widths", async (t) => {
@@ -701,8 +727,8 @@ test("a frozen clock and unchanged status checks do not rebuild the tree", async
   assert.equal(builds, 4);
 });
 
-test("widget fits single lines in a narrow pane without hiding tasks", async (t) => {
-  const clock = controlClock(t);
+test("widget fits single lines in a narrow pane without hiding tasks", (t) => {
+  controlClock(t);
   const session = startSession(t);
   for (let i = 0; i < 11; i++) {
     session.bashResult({ task_id: `bash-${i.toString(16)}` }, { command: `echo ${i}\u2028🙂界\x1b[31m\nlong\x1b[0m` });
@@ -719,7 +745,6 @@ test("widget fits single lines in a narrow pane without hiding tasks", async (t)
   const tiny = session.lines(1);
   assert.equal(tiny.length, full.length);
   assert.ok(tiny.every((line) => visibleWidth(line) <= 1));
-  await clock.advance(8_000);
   assert.deepEqual(session.statusCalls, []);
 });
 
@@ -951,7 +976,7 @@ test("history restore keeps widget and event switches independent", async (t) =>
 });
 
 
-test("a delayed restore reply does not drop a due normal poll or overlap it", async (t) => {
+test("a delayed idle restore does not overlap or delay a due busy poll once the restore replies", async (t) => {
   const clock = controlClock(t);
   const history = sessionHistory();
   history.record(first, "older restore ID");
@@ -962,11 +987,85 @@ test("a delayed restore reply does not drop a due normal poll or overlap it", as
   const session = startSession(t, { history, idle: true, initialStatuses: new Map<string, unknown>([[second, gate], [first, completed], [live, running]]) });
   await waitUntil(() => session.statusCalls.length === 1);
   session.bashResult({ task_id: live }, { command: "live handoff" });
+  session.setIdle(false);
   await clock.advance(4_000);
   assert.deepEqual(session.statusCalls, [second]);
   finish(completed);
+  await waitUntil(() => session.statusCalls.length === 2);
+  await nextTurn();
+  assert.deepEqual(session.statusCalls, [second, live]);
+  session.setIdle(true);
+  session.settled();
   await waitUntil(() => session.statusCalls.length === 3);
   assert.deepEqual(session.statusCalls, [second, live, first]);
+});
+
+test("a slow tracked check does not trigger another check outside the normal timer", async (t) => {
+  const clock = controlClock(t);
+  let finish!: (result: unknown) => void;
+  const slow = new Promise((resolve) => { finish = resolve; });
+  const session = startSession(t, { idle: true, initialStatuses: new Map([[first, slow]]) });
+  session.bashResult({ task_id: first }, { command: "tracked task" });
+  await clock.advance(9_000);
+  assert.deepEqual(session.statusCalls, [first]);
+  session.statuses.set(first, running);
+  finish(running);
+  await nextTurn();
+  await nextTurn();
+  assert.deepEqual(session.statusCalls, [first]);
+  assert.equal(session.lines().length, 3);
+  await clock.advance(1_000);
+  session.statuses.set(first, completed);
+  await clock.advance(2_000);
+  assert.deepEqual(session.statusCalls, [first, first]);
+  assert.deepEqual(session.lines(), []);
+});
+
+test("a recovery check selected while idle is not dispatched after Pi becomes busy", async (t) => {
+  const clock = controlClock(t);
+  const history = sessionHistory();
+  history.record(first, "recovery candidate");
+  const session = startSession(t, { history, idle: true, initialStatuses: new Map([[first, { success: false }]]) });
+  await waitUntil(() => session.statusCalls.length === 1);
+  await nextTurn();
+  session.bashResult({ task_id: second }, { command: "tracked task" });
+  session.statuses.set(second, running);
+  await clock.advance(8_000);
+  let finish!: (result: unknown) => void;
+  session.statuses.set(second, new Promise((resolve) => { finish = resolve; }));
+  await clock.advance(4_000);
+  assert.deepEqual(session.statusCalls, [first, second, second, second]);
+  session.setIdle(false);
+  session.statuses.set(first, completed);
+  finish(running);
+  await nextTurn();
+  assert.deepEqual(session.statusCalls, [first, second, second, second]);
+  session.setIdle(true);
+  session.settled();
+  await waitUntil(() => session.statusCalls.length === 5);
+  assert.equal(session.statusCalls.at(-1), first);
+});
+
+test("busy polling expires uncertain tracked tasks but leaves recovery expiry for idle", async (t) => {
+  const clock = controlClock(t);
+  const history = sessionHistory();
+  history.record(first, "uncertain recovery");
+  const session = startSession(t, { history, idle: true });
+  await waitUntil(() => session.statusCalls.length === 1);
+  await nextTurn();
+  session.setIdle(false);
+  session.bashResult({ task_id: second }, { command: "uncertain tracked task" });
+  await clock.advance(4_000);
+  assert.match(session.lines().join("\n"), /4s\? .*uncertain tracked task/s);
+  await clock.advance(60_000);
+  assert.deepEqual(session.lines(), []);
+  assert.deepEqual(session.emitted.map(({ data }) => data), [{ active: true }, { active: false }]);
+  assert.equal(session.statusCalls.filter((id) => id === first).length, 1);
+  assert.ok(!session.notices.some(({ message }) => message.includes("Could not restore")));
+  session.setIdle(true);
+  session.settled();
+  await waitUntil(() => session.notices.some(({ message }) => message.includes("Could not restore")));
+  assert.equal(session.statusCalls.filter((id) => id === first).length, 1);
 });
 
 test("an interrupted scan yields before reading the remaining entries and is retried on reload", async (t) => {

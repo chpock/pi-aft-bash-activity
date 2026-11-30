@@ -52,7 +52,7 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
   const recoveryIds = new Set<string>();
   let timer: ReturnType<typeof setInterval> | undefined;
   let recoveryTurn: ReturnType<typeof setImmediate> | undefined;
-  let polling = false;
+  let polling: "tracked" | "recovery" | undefined;
   let deferredPoll = false;
   let stopped = false;
   let missedHandoff = false;
@@ -103,10 +103,12 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
       }
     }
     let unrestored = 0;
-    for (const [id, candidate] of pending) {
-      if (candidate.unknownSince !== undefined && now - candidate.unknownSince >= UNKNOWN_LIMIT_MS) {
-        pending.delete(id);
-        unrestored++;
+    if (isIdle()) {
+      for (const [id, candidate] of pending) {
+        if (candidate.unknownSince !== undefined && now - candidate.unknownSince >= UNKNOWN_LIMIT_MS) {
+          pending.delete(id);
+          unrestored++;
+        }
       }
     }
     if (expired) syncTasks();
@@ -120,9 +122,9 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
     // prepareLoadout runs before Pi installs the new list of active tools.
     if (loadoutChanged) {
       if (!pending.size) return;
-    } else if (!isIdle() || polling) return;
+    } else if (polling) return;
     if (!loadoutChanged && !deferredPoll) {
-      if (!pending.size || !callableStatus()) return;
+      if (!isIdle() || !pending.size || !callableStatus()) return;
       const now = performance.now();
       let due = false;
       for (const task of pending.values()) {
@@ -147,14 +149,14 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
 
   async function checkCandidates(restoreOnly: boolean): Promise<void> {
     if (stopped) return;
-    if (!isIdle()) {
-      notePollPause("Pi is not idle");
+    if (!isIdle() && (restoreOnly || !candidates.size)) {
+      if (pending.size) notePollPause("Pi is not idle; recovery is paused");
       return;
     }
     expireUnknown();
     if (!candidates.size && !pending.size) return;
     if (polling) {
-      if (!restoreOnly && candidates.size && pending.size) deferredPoll = true;
+      if (!restoreOnly && candidates.size && polling === "recovery") deferredPoll = true;
       notePollPause("a previous poll is still in flight");
       return;
     }
@@ -163,11 +165,10 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
       pollPauseLogged = false;
       debug?.(`poll resumed: checking which candidates are due; candidates=${candidates.size}`);
     }
-    const cycleTimer = timer;
-    polling = true;
+    polling = "tracked";
     try {
       const checks = restoreOnly ? [] : [...candidates];
-      if (callableStatus()) {
+      if (isIdle() && callableStatus()) {
         const now = performance.now();
         // One recovery request per turn; its continuation yields before the next one starts.
         for (const item of pending) {
@@ -178,15 +179,11 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
       }
       for (const [id, candidate] of checks) {
         if (stopped) break;
-        if (!isIdle()) {
-          // A pending status check can outlive the timer that started this cycle.
-          if (timer !== undefined && timer === cycleTimer) notePollPause("Pi is not idle");
-          break;
-        }
-        const startedAt = performance.now();
         const restoring = pending.get(id) === candidate;
         const queue = restoring ? pending : candidates;
         if (queue.get(id) !== candidate) continue;
+        if (restoring && !isIdle()) continue;
+        const startedAt = performance.now();
         if (startedAt < candidate.nextCheckAt) {
           debug?.(`${id} poll deferred: next check due in ${Math.ceil(candidate.nextCheckAt - startedAt)}ms`);
           continue;
@@ -197,6 +194,7 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
         try {
           const tool = callableStatus();
           if (tool) {
+            polling = restoring ? "recovery" : "tracked";
             debug?.(`${id} requesting bash_status`);
             // AFT clamps the offset to EOF and skips PTY screen replay in paging mode.
             const reply = await tool.execute(`${NAME}-${id}`, {
@@ -264,7 +262,7 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
         else reconcileTimer();
       }
     } finally {
-      polling = false;
+      polling = undefined;
       scheduleRecovery();
     }
   }
