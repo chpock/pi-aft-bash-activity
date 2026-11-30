@@ -1,0 +1,45 @@
+{
+  "name": "pi-aft-bash-activity",
+  "version": "0.1.0",
+  "description": "Track AFT background Bash activity in Pi and emit session-local activity events",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chpock/pi-aft-bash-activity.git"
+  },
+  "keywords": ["pi-package", "aft", "herdr"],
+  "files": [
+    "extensions/index.ts",
+    "extensions/config.ts",
+    "extensions/activity-tracker.ts",
+    "extensions/events.ts",
+    "extensions/activity-widget.ts",
+    "extensions/recovery-history.ts",
+    "extensions/reload-snapshot.ts",
+    "examples/aft-bash-activity-herdr-bridge.ts",
+    "docs/*.md"
+  ],
+  "pi": {
+    "extensions": ["./extensions/index.ts"]
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "test": "node --test test/activity.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.6.1",
+    "@earendil-works/pi-tui": "1.6.1",
+    "@types/node": "22.19.19",
+    "typebox": "1.3.27",
+    "typescript": "7.0.2"
+  }
+}

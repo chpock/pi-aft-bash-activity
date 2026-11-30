@@ -1,0 +1,1134 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { beforeEach, test, type TestContext } from "node:test";
+import type { ExtensionAPI, ToolDefinition, ToolLoadout } from "@earendil-works/pi-coding-agent";
+import { stripTerminalSequences, visibleWidth, type Component } from "@earendil-works/pi-tui";
+import extension from "../extensions/index.ts";
+import herdrBridge from "../examples/aft-bash-activity-herdr-bridge.ts";
+
+const ACTIVITY = "aft-bash:background-activity";
+const HERDR = "herdr:busy";
+const herdrEnv = {
+  HERDR_ENV: "1",
+  HERDR_PANE_ID: "test-pane",
+  HERDR_SOCKET_PATH: "/unused-test-socket",
+};
+
+function setEnv(t: TestContext, env: Record<string, string | undefined>) {
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+}
+
+beforeEach((t) => {
+  assert.ok("after" in t);
+  const agentDir = mkdtempSync(join(tmpdir(), "aft-bash-activity-test-"));
+  setEnv(t, { PI_CODING_AGENT_DIR: agentDir });
+  t.after(() => rmSync(agentDir, { recursive: true, force: true }));
+});
+
+function configPath() {
+  return join(process.env.PI_CODING_AGENT_DIR!, "extensions", "pi-aft-bash-activity", "config.json");
+}
+
+function writeConfig(contents: string) {
+  const path = configPath();
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, contents);
+}
+
+function createBus() {
+  const emitter = new EventEmitter();
+  const emitted: { channel: string; data: unknown }[] = [];
+  const listenerErrors: { channel: string; error: unknown }[] = [];
+  return {
+    emitted,
+    listenerErrors,
+    events: {
+      on: (channel: string, handler: (data: unknown) => void) => {
+        const reportingHandler = (data: unknown) => {
+          try {
+            handler(data);
+          } catch (error) {
+            listenerErrors.push({ channel, error });
+          }
+        };
+        emitter.on(channel, reportingHandler);
+        return () => emitter.off(channel, reportingHandler);
+      },
+      emit: (channel: string, data: unknown) => {
+        emitted.push({ channel, data });
+        emitter.emit(channel, data);
+      },
+    },
+  };
+}
+
+const aftPath = "/test/node_modules/@cortexkit/aft-pi/dist/index.js";
+
+function sessionHistory() {
+  type Entry = { id: string; parentId: string | null; type: string; message?: object };
+  const entries = new Map<string, Entry>();
+  let leaf: Entry | undefined;
+  let reads = 0;
+  const add = (type: string, message?: object) => {
+    leaf = { id: String(entries.size + 1), parentId: leaf?.id ?? null, type, message };
+    entries.set(leaf.id, leaf);
+  };
+  return {
+    getSessionId: () => "test-session",
+    getHeader: () => null,
+    getLeafId: () => leaf?.id ?? null,
+    getLeafEntry: () => { reads++; return leaf; },
+    getEntry: (id: string) => { reads++; return entries.get(id); },
+    get reads() { return reads; },
+    filler: () => add("model_change"),
+    branch(id: string | null) { leaf = id === null ? undefined : entries.get(id); },
+    record(id: string, command: string, details: object = { task_id: id }) {
+      const callId = `call-${entries.size}`;
+      add("message", { role: "assistant", timestamp: Date.now(), content: [{ type: "toolCall", id: callId, name: "bash", arguments: { command } }] });
+      add("message", { role: "toolResult", toolName: "bash", toolCallId: callId, details, timestamp: Date.now(), isError: false });
+    },
+  };
+}
+
+const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
+async function waitUntil(predicate: () => boolean) {
+  for (let i = 0; i < 1_000 && !predicate(); i++) await nextTurn();
+  assert.ok(predicate(), "condition did not become true");
+}
+
+const running = { success: true, status: "running" };
+const completed = { success: true, status: "completed" };
+
+function startSession(t: TestContext, {
+  herdr = false, mode = "tui", tuiMode = "fullscreen", worker = false, bridge, idle = false, reason = "startup",
+  bashPath = aftPath, statusPath = aftPath, statusCallable = true, helperActive = true,
+  history = sessionHistory(), initialStatuses = new Map(), cwd = "/test",
+  theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text },
+}: {
+  herdr?: boolean;
+  mode?: "tui" | "rpc";
+  reason?: "startup" | "reload" | "fork";
+  cwd?: string;
+  tuiMode?: "regular" | "fullscreen";
+  worker?: boolean;
+  idle?: boolean;
+  bridge?: (pi: ExtensionAPI) => void;
+  bashPath?: string;
+  statusPath?: string;
+  statusCallable?: boolean;
+  helperActive?: boolean;
+  history?: ReturnType<typeof sessionHistory>;
+  initialStatuses?: Map<unknown, unknown>;
+  theme?: { fg(color: string, text: string): string; bold(text: string): string };
+} = {}) {
+  setEnv(t, {
+    HERDR_ENV: herdr ? herdrEnv.HERDR_ENV : undefined,
+    HERDR_PANE_ID: herdr ? herdrEnv.HERDR_PANE_ID : undefined,
+    HERDR_SOCKET_PATH: herdr ? herdrEnv.HERDR_SOCKET_PATH : undefined,
+    MAGIC_CONTEXT_PI_SUBAGENT: worker ? "1" : undefined,
+  });
+  const listeners = new Map<string, (event: unknown, ctx: unknown) => void>();
+  const bus = createBus();
+  const notices: { message: string; level: string }[] = [];
+  const widgets = new Map<string, Component & { dispose?(): void }>();
+  const statusCalls: unknown[] = [];
+  const statuses = new Map(initialStatuses);
+  let idleNow = idle;
+  const clearWidgets = () => {
+    for (const widget of widgets.values()) widget.dispose?.();
+    widgets.clear();
+  };
+  let renderRequests = 0;
+  const tui = { mode: tuiMode, requestRender: () => renderRequests++ };
+  const ctx = {
+    mode,
+    hasUI: true,
+    cwd,
+    sessionManager: history,
+    isIdle: () => idleNow,
+    ui: {
+      notify: (message: string, level: string) => notices.push({ message, level }),
+      setWidget(key: string, factory?: (tui: object, theme: object) => Component & { dispose?(): void }) {
+        widgets.get(key)?.dispose?.();
+        widgets.delete(key);
+        if (factory) widgets.set(key, factory(tui, theme));
+        tui.requestRender();
+      },
+    },
+  };
+  const activeTools = new Set(statusCallable ? ["bash", "bash_status"] : ["bash"]);
+  const statusTool: ToolLoadout["callable"][number] = {
+    name: "bash_status",
+    label: "bash_status",
+    description: "Return task status",
+    parameters: {},
+    execute: async (_callId, params) => {
+      const id = (params as { task_id: string }).task_id;
+      statusCalls.push(id);
+      return { content: [], details: await statuses.get(id) };
+    },
+  };
+  let helper: ToolDefinition;
+  const selectTools = (hasHelper: boolean, hasStatus: boolean) => {
+    activeTools.clear();
+    activeTools.add("bash");
+    if (hasStatus) activeTools.add("bash_status");
+    if (!hasHelper) return;
+    const callable = hasStatus ? [statusTool] : [];
+    // Pi calls prepareLoadout before publishing the new active tool list.
+    helper.prepareLoadout?.({
+      declared: callable,
+      callable,
+      registered: [statusTool],
+      getExposure: () => "direct",
+      getNamespace: () => undefined,
+      getPromptGuidelines: () => [],
+    });
+    activeTools.add(helper.name);
+  };
+  const pi = {
+    on: (event: string, handler: (event: unknown, ctx: unknown) => void) => listeners.set(event, handler),
+    events: bus.events,
+    getAllTools: () => [
+      { name: "bash", sourceInfo: { path: bashPath } },
+      { name: "bash_status", sourceInfo: { path: statusPath } },
+    ],
+    getActiveTools: () => [...activeTools],
+    registerTool: (tool: ToolDefinition) => {
+      helper = tool;
+      selectTools(helperActive, statusCallable);
+    },
+  };
+  const api = pi as unknown as ExtensionAPI;
+  bridge?.(api);
+  extension(api);
+  const emit = (name: string, event: unknown) => listeners.get(name)?.(event, ctx);
+  emit("session_start", { reason });
+  let stopped = false;
+  const shutdown = (reason: "quit" | "reload" = "quit") => {
+    if (stopped) return;
+    stopped = true;
+    emit("session_shutdown", { reason });
+  };
+  t.after(() => shutdown());
+  return {
+    emitted: bus.emitted,
+    notices,
+    setIdle: (value: boolean) => { idleNow = value; },
+    settled: () => emit("agent_settled", {}),
+    async branch(id: string | null, earlierListener?: Promise<unknown>) {
+      const oldLeafId = history.getLeafId();
+      emit("session_before_tree", { preparation: { oldLeafId, targetId: id } });
+      history.branch(id);
+      if (earlierListener) await earlierListener;
+      emit("session_tree", { oldLeafId, newLeafId: id });
+    },
+    selectTools,
+    bashResult: (details: unknown, input: unknown = {}) => emit("tool_result", { toolName: "bash", isError: false, details, input }),
+    statusCalls,
+    statuses,
+    lines: (width = 80) => widgets.values().next().value?.render(width) ?? [],
+    invalidateWidgets: () => { for (const widget of widgets.values()) widget.invalidate(); },
+    setTuiMode: (mode: typeof tui.mode) => { tui.mode = mode; },
+    get renderRequests() { return renderRequests; },
+    clearWidgets,
+    shutdown,
+  };
+}
+
+test("one activity pair for multiple background handoffs, even outside Herdr without a bridge", (t) => {
+  const session = startSession(t);
+  assert.equal(session.emitted.length, 0);
+  session.bashResult({ task_id: "bash-0123456789abcdef" });
+  session.bashResult({ task_id: "bash-fedcba9876543210" });
+  assert.deepEqual([...session.emitted], [{ channel: ACTIVITY, data: { active: true } }]);
+  session.shutdown();
+  assert.deepEqual(session.emitted, [
+    { channel: ACTIVITY, data: { active: true } },
+    { channel: ACTIVITY, data: { active: false } },
+  ]);
+});
+
+test("the tracker does not emit Herdr events directly, even in a Herdr pane", (t) => {
+  const session = startSession(t, { herdr: true });
+  session.bashResult({ task_id: "bash-0123456789abcdef" });
+  session.shutdown();
+  assert.deepEqual(session.emitted.map(({ channel }) => channel), [ACTIVITY, ACTIVITY]);
+});
+
+test("the optional bridge forwards one balanced Herdr pair in a Herdr pane", (t) => {
+  const session = startSession(t, { herdr: true, bridge: herdrBridge });
+  session.bashResult({ task_id: "bash-0123456789abcdef" });
+  session.bashResult({ task_id: "bash-fedcba9876543210" });
+  session.shutdown();
+  assert.deepEqual(session.emitted, [
+    { channel: ACTIVITY, data: { active: true } },
+    { channel: HERDR, data: { active: true } },
+    { channel: ACTIVITY, data: { active: false } },
+    { channel: HERDR, data: { active: false } },
+  ]);
+});
+
+test("the optional bridge does not forward activity outside Herdr", (t) => {
+  const session = startSession(t, { bridge: herdrBridge });
+  session.bashResult({ task_id: "bash-0123456789abcdef" });
+  session.shutdown();
+  assert.deepEqual(session.emitted.map(({ channel }) => channel), [ACTIVITY, ACTIVITY]);
+});
+
+test("the bridge refuses a malformed event without emitting a Herdr release", (t) => {
+  setEnv(t, herdrEnv);
+  const bus = createBus();
+  herdrBridge({ events: bus.events } as unknown as ExtensionAPI);
+  const invalid = { active: "false" };
+  bus.events.emit(ACTIVITY, invalid);
+  assert.deepEqual(bus.emitted, [{ channel: ACTIVITY, data: invalid }]);
+  assert.equal(bus.listenerErrors.length, 1);
+  assert.equal(bus.listenerErrors[0].channel, ACTIVITY);
+  const { error } = bus.listenerErrors[0];
+  assert.ok(error instanceof TypeError);
+  assert.match(error.message, /requires a boolean active field/);
+});
+
+test("an inactive session emits no activity at shutdown", (t) => {
+  const session = startSession(t);
+  session.shutdown();
+  assert.deepEqual(session.emitted, []);
+});
+
+test("RPC and delegated TUI sessions skip config and do not track handoffs", (t) => {
+  writeConfig('{');
+  for (const options of [{ mode: "rpc" as const }, { worker: true }]) {
+    const session = startSession(t, options);
+    session.bashResult({ task_id: "bash-0123456789abcdef" });
+    session.shutdown();
+    assert.deepEqual(session.emitted, []);
+    assert.deepEqual(session.notices, []);
+  }
+});
+
+test("inline successes produce no UI errors; invalid background handoffs produce a named UI error", (t) => {
+  const session = startSession(t);
+  const errors = () => session.notices.filter(({ level }) => level === "error");
+  session.bashResult({ task_id: "bash-0011223344556677", exit_code: 0, duration_ms: 20 });
+  session.bashResult({});
+  assert.deepEqual(errors(), []);
+  session.bashResult({ task_id: "not-a-bash-task" });
+  assert.deepEqual(session.emitted, []);
+  const reported = errors();
+  assert.equal(reported.length, 1);
+  assert.match(reported[0].message, /^\[pi-aft-bash-activity\].*invalid background task ID/);
+});
+
+function controlClock(t: TestContext) {
+  let now = 0;
+  type Interval = { period: number; next: number; run: () => void; unref(): Interval };
+  const intervals = new Set<Interval>();
+  t.mock.method(performance, "now", () => now);
+  t.mock.method(globalThis, "setInterval", (run: () => void, period: number) => {
+    const interval: Interval = { run, period, next: now + period, unref: () => interval };
+    intervals.add(interval);
+    return interval;
+  });
+  t.mock.method(globalThis, "clearInterval", (interval: Interval) => intervals.delete(interval));
+  return {
+    get activeIntervals() { return intervals.size; },
+    async advance(ms: number) {
+      const end = now + ms;
+      while (true) {
+        const next = [...intervals].reduce((min, interval) => Math.min(min, interval.next), Infinity);
+        if (next > end) break;
+        now = next;
+        for (const interval of intervals) {
+          if (interval.next !== next) continue;
+          interval.next += interval.period;
+          interval.run();
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      now = end;
+    },
+  };
+}
+
+const first = "bash-0123456789abcdef";
+const second = "bash-fedcba9876543210";
+
+test("unsupported or unavailable AFT tools report why tracking is unavailable", async (t) => {
+  const clock = controlClock(t);
+  const cases = [
+    [{ bashPath: "/test/another-extension/index.ts" }, /bash is not registered by the supported AFT extension/],
+    [{ statusPath: "/test/another-extension/index.ts" }, /bash_status is not registered by the same AFT extension/],
+    [{ statusCallable: false }, /AFT bash_status is not callable/],
+    [{ helperActive: false }, /the loadout helper is inactive/],
+  ] as const;
+  for (const [options, reason] of cases) {
+    const session = startSession(t, { idle: true, ...options });
+    assert.equal(session.notices.length, 1);
+    assert.equal(session.notices[0].level, "error");
+    assert.match(session.notices[0].message, reason);
+
+    session.bashResult({ task_id: first }, { command: "npm test" });
+    await clock.advance(4_000);
+    assert.deepEqual(session.emitted, []);
+    assert.deepEqual(session.lines(), []);
+    assert.deepEqual(session.statusCalls, []);
+    assert.equal(clock.activeIntervals, 0);
+    session.shutdown();
+  }
+});
+
+test("a missing config enables both features without creating the file", (t) => {
+  const session = startSession(t);
+  session.bashResult({ task_id: first }, { command: "npm test" });
+  assert.ok(session.lines().some((line) => line.includes("npm test")));
+  assert.deepEqual(session.emitted, [{ channel: ACTIVITY, data: { active: true } }]);
+  assert.deepEqual(session.notices, []);
+  assert.equal(existsSync(configPath()), false);
+});
+
+test("emitEvents false keeps the widget and status checks but emits no events", async (t) => {
+  const clock = controlClock(t);
+  writeConfig('{"emitEvents": false}');
+  const session = startSession(t, { idle: true });
+  session.bashResult({ task_id: first }, { command: "npm test" });
+  assert.ok(session.lines().some((line) => line.includes("npm test")));
+  session.statuses.set(first, { success: true, status: "completed" });
+  await clock.advance(4_000);
+  assert.deepEqual(session.statusCalls, [first]);
+  assert.deepEqual(session.lines(), []);
+  session.shutdown();
+  assert.deepEqual(session.emitted, []);
+  assert.deepEqual(session.notices, []);
+});
+
+test("showWidget false keeps balanced events and status checks without rendering", async (t) => {
+  const clock = controlClock(t);
+  writeConfig('{"showWidget": false}');
+  const session = startSession(t, { idle: true });
+  session.bashResult({ task_id: first }, { command: "npm test" });
+  assert.deepEqual(session.lines(), []);
+  assert.deepEqual(session.emitted, [{ channel: ACTIVITY, data: { active: true } }]);
+  session.statuses.set(first, { success: true, status: "completed" });
+  await clock.advance(4_000);
+  assert.deepEqual(session.statusCalls, [first]);
+  assert.deepEqual(session.emitted, [
+    { channel: ACTIVITY, data: { active: true } },
+    { channel: ACTIVITY, data: { active: false } },
+  ]);
+  assert.equal(session.renderRequests, 0);
+  assert.deepEqual(session.notices, []);
+});
+
+test("both flags false skips tracking until reload reads updated flags", async (t) => {
+  const clock = controlClock(t);
+  writeConfig('{"emitEvents": false, "showWidget": false}');
+  const session = startSession(t, { idle: true });
+  writeConfig('{"emitEvents": true, "showWidget": false}');
+  session.bashResult({ task_id: first }, { command: "npm test" });
+  await clock.advance(4_000);
+  assert.deepEqual(session.statusCalls, []);
+  assert.deepEqual(session.emitted, []);
+  assert.equal(session.renderRequests, 0);
+  assert.equal(clock.activeIntervals, 0);
+  assert.deepEqual(session.notices, []);
+  session.shutdown();
+
+  const restarted = startSession(t, { reason: "reload" });
+  restarted.bashResult({ task_id: first }, { command: "npm test" });
+  assert.deepEqual(restarted.lines(), []);
+  assert.deepEqual(restarted.notices, []);
+  assert.deepEqual(restarted.emitted, [{ channel: ACTIVITY, data: { active: true } }]);
+});
+
+test("invalid or unreadable config reports an error and uses both defaults", (t) => {
+  const invalidConfigs = [
+    ['{"emitEvents": false,', /invalid JSON/],
+    ['null', /JSON object/],
+    ['[]', /JSON object/],
+    ['{"emitEvents": false, "showWiget": false}', /unknown.*showWiget/],
+    ['{"emitEvents": false, "showWidget": "false"}', /showWidget.*boolean/],
+    ['{"emitEvents": 0, "showWidget": false}', /emitEvents.*boolean/],
+    // FreeBSD can return directory data instead of rejecting the read.
+    [undefined, process.platform === "freebsd" ? /could not read|invalid JSON/ : /could not read/],
+  ] as const;
+  for (const [contents, reason] of invalidConfigs) {
+    if (contents === undefined) {
+      rmSync(configPath());
+      mkdirSync(configPath());
+    } else {
+      writeConfig(contents);
+    }
+    const session = startSession(t);
+    assert.equal(session.notices.length, 1);
+    const [notice] = session.notices;
+    assert.equal(notice.level, "error");
+    assert.match(notice.message, /^\[pi-aft-bash-activity\]/);
+    assert.ok(notice.message.includes(configPath()));
+    assert.match(notice.message, reason);
+    session.bashResult({ task_id: first }, { command: "npm test" });
+    assert.ok(session.lines().some((line) => line.includes("npm test")));
+    assert.deepEqual(session.emitted, [{ channel: ACTIVITY, data: { active: true } }]);
+    session.shutdown();
+  }
+});
+
+test("widget uses invocation text and draws one task branch with optional description", async (t) => {
+  const clock = controlClock(t);
+  const session = startSession(t, { idle: true });
+  assert.deepEqual(session.lines(), []);
+  session.bashResult({ task_id: first }, { command: "npm run build", description: "Build frontend" });
+  session.bashResult({ task_id: second }, { command: "cargo test --workspace", description: "\x1b[31m\u2028\u202e" });
+  session.bashResult({ task_id: first }, { command: "duplicate" });
+  assert.deepEqual(session.lines(), [
+    "● AFT Bash tasks",
+    "├─ ⠋ 0s  Build frontend",
+    "│  └─ npm run build",
+    "└─ ⠋ 0s  cargo test --workspace",
+  ]);
+  const initial = session.lines();
+  const renders = session.renderRequests;
+  await clock.advance(80);
+  assert.notDeepEqual(session.lines(), initial);
+  assert.ok(session.renderRequests > renders);
+  assert.deepEqual(session.statusCalls, []);
+
+  session.statuses.set(first, { success: true, status: "running", command: "AFT wrapper", elapsed_ms: 134_900 });
+  session.statuses.set(second, { success: true, status: "running", started_at: Date.now() - 60_000 });
+  await clock.advance(3_920);
+  assert.deepEqual(session.statusCalls, [first, second]);
+  assert.deepEqual(session.lines().map((line) => line.replace(/[\u2800-\u28ff]/gu, "◌")), [
+    "● AFT Bash tasks",
+    "├─ ◌ 4s  Build frontend",
+    "│  └─ npm run build",
+    "└─ ◌ 4s  cargo test --workspace",
+  ]);
+  await clock.advance(1_000);
+  assert.match(session.lines()[1], /5s  Build frontend$/);
+  assert.match(session.lines()[3], /5s  cargo test --workspace$/);
+  assert.deepEqual(session.statusCalls, [first, second]);
+
+  session.statuses.set(first, { success: true, status: "completed" });
+  await clock.advance(3_000);
+  assert.deepEqual(session.lines().slice(0, 1), ["● AFT Bash tasks"]);
+  assert.equal(session.lines().length, 2);
+  assert.match(session.lines()[1], /^└─ .*cargo test --workspace$/);
+  assert.deepEqual(session.emitted, [{ channel: ACTIVITY, data: { active: true } }]);
+
+  session.statuses.set(second, { success: true, status: "completed" });
+  await clock.advance(4_000);
+  assert.deepEqual(session.lines(), []);
+  assert.deepEqual(session.statusCalls, [first, second, first, second, second]);
+  assert.deepEqual(session.emitted, [
+    { channel: ACTIVITY, data: { active: true } }, { channel: ACTIVITY, data: { active: false } },
+  ]);
+  const stoppedRenders = session.renderRequests;
+  await clock.advance(12_000);
+  assert.equal(session.renderRequests, stoppedRenders);
+  assert.equal(session.statusCalls.length, 5);
+});
+
+test("widget freezes uncertain time, resumes from the same handoff on recovery, and clears on expiry", async (t) => {
+  const clock = controlClock(t);
+  const session = startSession(t, { idle: true });
+  session.bashResult({ task_id: first }, { command: "sleep 120" });
+  await clock.advance(4_000);
+  assert.match(session.lines()[1], /4s\?  sleep 120$/);
+  await clock.advance(4_000);
+  assert.match(session.lines()[1], /4s\?  sleep 120$/);
+  session.statuses.set(first, { success: true, status: "running" });
+  await clock.advance(8_000);
+  assert.match(session.lines()[1], /16s  sleep 120$/);
+  session.statuses.delete(first);
+  await clock.advance(4_000);
+  assert.match(session.lines()[1], /20s\?  sleep 120$/);
+  await clock.advance(60_000);
+  assert.deepEqual(session.lines(), []);
+  assert.deepEqual(session.emitted.map(({ data }) => data), [{ active: true }, { active: false }]);
+});
+
+test("busy Pi shows independent elapsed times starting at each task handoff without polling", async (t) => {
+  const clock = controlClock(t);
+  const session = startSession(t);
+  await clock.advance(8_000);
+  session.bashResult({ task_id: first }, { command: "first command" });
+  assert.match(session.lines()[1], /0s  first command$/);
+  await clock.advance(5_000);
+  session.bashResult({ task_id: second }, { command: "second command" });
+  assert.match(session.lines()[1], /5s  first command$/);
+  assert.match(session.lines()[2], /0s  second command$/);
+  const redraws = session.renderRequests;
+  await clock.advance(60_000);
+  assert.ok(session.renderRequests > redraws);
+  assert.match(session.lines()[1], /1m 05s  first command$/);
+  assert.match(session.lines()[2], /1m 00s  second command$/);
+  await clock.advance(3_600_000);
+  assert.match(session.lines()[1], /1h 01m 05s  first command$/);
+  assert.match(session.lines()[2], /1h 01m 00s  second command$/);
+  assert.deepEqual(session.statusCalls, []);
+});
+
+test("widget uses theme roles for the tree, text, and status without changing line widths", async (t) => {
+  const clock = controlClock(t);
+  const colors: Record<string, number> = { toolTitle: 36, accent: 35, muted: 37, warning: 31, text: 97, mdCode: 33, dim: 90 };
+  const theme = {
+    fg: (color: string, text: string) => `\x1b[${colors[color]}m${text}\x1b[39m`,
+    bold: (text: string) => `\x1b[1m${text}\x1b[22m`,
+  };
+  const session = startSession(t, { idle: true, theme });
+  session.bashResult({ task_id: first }, { command: "printf '🙂界'", description: "Build frontend" });
+  session.bashResult({ task_id: second }, { command: "cargo test --workspace" });
+  const { fg, bold } = theme;
+  assert.deepEqual(session.lines(), [
+    fg("toolTitle", bold("● AFT Bash tasks")),
+    `${fg("dim", "├─")} ${fg("accent", "⠋")} ${fg("muted", "0s")}  ${fg("text", "Build frontend")}`,
+    `${fg("dim", "│  └─")} ${fg("mdCode", "printf '🙂界'")}`,
+    `${fg("dim", "└─")} ${fg("accent", "⠋")} ${fg("muted", "0s")}  ${fg("mdCode", "cargo test --workspace")}`,
+  ]);
+  const narrow = session.lines(16);
+  assert.ok(narrow.every((line) => visibleWidth(line) <= 16));
+  assert.match(stripTerminalSequences(narrow[2]), /^│  └─ printf .*…$/);
+  assert.match(narrow[2], /\x1b\[33mprintf [^\x1b]*\x1b\[(?:0|39)m…/u);
+  assert.equal(stripTerminalSequences(session.lines(1)[1]), "⠋");
+
+  session.statuses.set(second, { success: true, status: "running" });
+  await clock.advance(4_000);
+  const [, uncertain, , live] = session.lines();
+  assert.ok(uncertain.includes(`${fg("muted", "4s")}${fg("warning", "?")}`));
+  assert.ok(!live.includes(fg("warning", "?")));
+  assert.match(stripTerminalSequences(uncertain), /4s\?  Build frontend$/);
+  assert.match(stripTerminalSequences(live), /4s {3}cargo test --workspace$/);
+});
+
+test("spinner frames reuse the tree until visible tasks, elapsed seconds, width or theme change", async (t) => {
+  const clock = controlClock(t);
+  let builds = 0;
+  let accent = 35;
+  const theme = {
+    fg: (role: string, text: string) => {
+      if (role === "toolTitle") builds++;
+      return role === "accent" ? `\x1b[${accent}m${text}\x1b[39m` : text;
+    },
+    bold: (text: string) => text,
+  };
+  const session = startSession(t, { idle: true, theme });
+  session.bashResult({ task_id: first }, { command: "echo ⠋", description: "Print ⠋" });
+  const initial = session.lines();
+  assert.equal(builds, 1);
+  for (let i = 0; i < 12; i++) {
+    await clock.advance(80);
+    const lines = session.lines();
+    assert.strictEqual(session.lines(), lines);
+    assert.match(stripTerminalSequences(lines[1]), /0s  Print ⠋$/);
+    assert.equal(lines[2], initial[2]);
+  }
+  assert.notEqual(session.lines()[1], initial[1]);
+  assert.equal(builds, 1);
+  assert.deepEqual(session.statusCalls, []);
+
+  await clock.advance(40);
+  assert.match(session.lines()[1], /1s  Print ⠋$/);
+  assert.equal(builds, 2);
+  await clock.advance(250);
+  session.bashResult({ task_id: second }, { command: "echo second" });
+  assert.match(session.lines()[3], /0s  echo second$/);
+  assert.equal(builds, 3);
+  assert.ok(session.lines(8).every((line) => visibleWidth(line) <= 8));
+  assert.equal(builds, 4);
+  assert.strictEqual(session.lines(8), session.lines(8));
+  assert.equal(builds, 4);
+
+  accent = 36;
+  session.invalidateWidgets();
+  assert.match(session.lines(8)[1], /\x1b\[36m/);
+  assert.equal(builds, 5);
+  assert.match(stripTerminalSequences(session.lines()[1]), /1s  Print ⠋$/);
+  assert.equal(builds, 6);
+  await clock.advance(750);
+  assert.match(stripTerminalSequences(session.lines()[1]), /2s  Print ⠋$/);
+  assert.match(stripTerminalSequences(session.lines()[3]), /0s  echo second$/);
+  assert.equal(builds, 7);
+  await clock.advance(250);
+  assert.match(stripTerminalSequences(session.lines()[3]), /1s  echo second$/);
+  assert.equal(builds, 8);
+});
+
+test("a frozen clock and unchanged status checks do not rebuild the tree", async (t) => {
+  const clock = controlClock(t);
+  let builds = 0;
+  const theme = {
+    fg: (role: string, text: string) => { if (role === "toolTitle") builds++; return text; },
+    bold: (text: string) => text,
+  };
+  const session = startSession(t, { idle: true, theme });
+  session.bashResult({ task_id: first }, { command: "sleep 120" });
+  session.statuses.set(first, { success: true, status: "running" });
+  await clock.advance(3_960);
+  assert.match(session.lines()[1], /3s  sleep 120$/);
+  await clock.advance(40);
+  assert.match(session.lines()[1], /4s  sleep 120$/);
+  assert.equal(builds, 2);
+  assert.deepEqual(session.statusCalls, [first]);
+  session.statuses.delete(first);
+  await clock.advance(4_000);
+  const frozen = session.lines();
+  assert.match(frozen[1], /8s\?  sleep 120$/);
+  assert.equal(builds, 3);
+  await clock.advance(12_080);
+  assert.match(session.lines()[1], /8s\?  sleep 120$/);
+  assert.notEqual(session.lines()[1], frozen[1]);
+  assert.equal(builds, 3);
+  assert.deepEqual(session.statusCalls, [first, first, first]);
+  session.statuses.set(first, { success: true, status: "running" });
+  await clock.advance(11_920);
+  assert.match(session.lines()[1], /32s  sleep 120$/);
+  assert.equal(builds, 4);
+});
+
+test("widget fits single lines in a narrow pane without hiding tasks", async (t) => {
+  const clock = controlClock(t);
+  const session = startSession(t);
+  for (let i = 0; i < 11; i++) {
+    session.bashResult({ task_id: `bash-${i.toString(16)}` }, { command: `echo ${i}\u2028🙂界\x1b[31m\nlong\x1b[0m` });
+  }
+  const full = session.lines();
+  assert.equal(full.length, 12);
+  assert.match(full[1], /echo 0 🙂界 long$/);
+  assert.doesNotMatch(full.join(""), /[\x1b\u2028\n]/u);
+  const narrow = session.lines(16);
+  assert.equal(narrow.length, full.length);
+  assert.match(narrow[1], /^├─ ⠋ 0s  echo/);
+  assert.match(stripTerminalSequences(narrow[1]), /…$/);
+  assert.ok(narrow.every((line) => visibleWidth(line) <= 16));
+  const tiny = session.lines(1);
+  assert.equal(tiny.length, full.length);
+  assert.ok(tiny.every((line) => visibleWidth(line) <= 1));
+  await clock.advance(8_000);
+  assert.deepEqual(session.statusCalls, []);
+});
+
+test("missing invocation text does not invent a row or release the Herdr hold", async (t) => {
+  const clock = controlClock(t);
+  const session = startSession(t, { idle: true });
+  session.bashResult({ task_id: first }, { description: "Unusable" });
+  session.statuses.set(first, { success: true, status: "running", command: "AFT wrapper", elapsed_ms: 2_000 });
+  await clock.advance(4_000);
+  assert.deepEqual(session.lines(), []);
+  assert.deepEqual(session.emitted, [{ channel: ACTIVITY, data: { active: true } }]);
+  assert.deepEqual(session.statusCalls, [first]);
+});
+
+test("shutdown disposes animation and a pending status reply cannot restore the widget", async (t) => {
+  const clock = controlClock(t);
+  const session = startSession(t, { idle: true });
+  let resolveReply!: (value: unknown) => void;
+  const reply = new Promise((resolve) => { resolveReply = resolve; });
+  session.bashResult({ task_id: first }, { command: "sleep 120" });
+  session.statuses.set(first, reply);
+  await clock.advance(4_000);
+  assert.deepEqual(session.statusCalls, [first]);
+  assert.equal(session.lines().length, 2);
+  session.shutdown();
+  assert.deepEqual(session.lines(), []);
+  const stoppedRenders = session.renderRequests;
+  resolveReply({ success: true, status: "running", elapsed_ms: 8_000 });
+  await clock.advance(4_000);
+  assert.deepEqual(session.lines(), []);
+  assert.equal(session.renderRequests, stoppedRenders);
+  assert.deepEqual(session.emitted.map(({ data }) => data), [{ active: true }, { active: false }]);
+});
+
+
+test("widget removes complete terminal sequences without swallowing later command text", (t) => {
+  controlClock(t);
+  const session = startSession(t);
+  session.bashResult({ task_id: first }, {
+    command: "printf \x1b[2Amore\x9b2K text\x1b]0;title\x1b\\\x1bPprivate\x1b\\",
+    description: "\x1b[2A",
+  });
+  assert.deepEqual(session.lines().map(stripTerminalSequences), [
+    "● AFT Bash tasks",
+    "└─ ⠋ 0s  printf more text",
+  ]);
+});
+
+test("host widget disposal before reload shutdown is not undone by a pending poll", async (t) => {
+  const clock = controlClock(t);
+  const session = startSession(t, { idle: true });
+  let resolveReply!: (value: unknown) => void;
+  const reply = new Promise((resolve) => { resolveReply = resolve; });
+  session.bashResult({ task_id: first }, { command: "sleep 120" });
+  session.statuses.set(first, reply);
+  await clock.advance(4_000);
+  assert.deepEqual(session.statusCalls, [first]);
+  assert.match(session.lines()[1], /sleep 120$/);
+  assert.equal(clock.activeIntervals, 2);
+  session.clearWidgets();
+  assert.equal(clock.activeIntervals, 1);
+  const renders = session.renderRequests;
+  resolveReply({ success: false });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await clock.advance(80);
+  assert.deepEqual(session.lines(), []);
+  assert.equal(session.renderRequests, renders);
+  session.shutdown();
+  assert.deepEqual(session.emitted.map(({ data }) => data), [{ active: true }, { active: false }]);
+});
+
+test("ordinary empty-state removal permits a later handoff to show the widget again", async (t) => {
+  const clock = controlClock(t);
+  const session = startSession(t, { idle: true });
+  session.bashResult({ task_id: first }, { command: "sleep 1" });
+  session.statuses.set(first, { success: true, status: "completed" });
+  await clock.advance(4_000);
+  assert.deepEqual(session.lines(), []);
+  session.bashResult({ task_id: second }, { command: "sleep 120" });
+  assert.match(session.lines()[1], /sleep 120$/);
+});
+
+
+test("regular mode renders no task rows and switching modes preserves tracking", async (t) => {
+  const clock = controlClock(t);
+  const session = startSession(t, { tuiMode: "regular", idle: true, herdr: true, bridge: herdrBridge });
+  session.bashResult({ task_id: first }, { command: "sleep 120", description: "Run in background" });
+  session.statuses.set(first, { success: true, status: "running", elapsed_ms: 4_000 });
+  const unchanged = session.renderRequests;
+  assert.deepEqual(session.lines(), []);
+  assert.equal(clock.activeIntervals, 1); // Only the AFT poll timer.
+  await clock.advance(4_000);
+  assert.equal(session.renderRequests, unchanged);
+  assert.deepEqual(session.statusCalls, [first]);
+  assert.deepEqual(session.emitted, [
+    { channel: ACTIVITY, data: { active: true } }, { channel: HERDR, data: { active: true } },
+  ]);
+
+  session.setTuiMode("fullscreen");
+  const firstFrame = session.lines();
+  assert.equal(firstFrame.length, 3);
+  assert.match(firstFrame[1], /4s  Run in background$/);
+  assert.equal(clock.activeIntervals, 2);
+  const beforeAnimation = session.renderRequests;
+  await clock.advance(80);
+  assert.ok(session.renderRequests > beforeAnimation);
+  assert.notDeepEqual(session.lines(), firstFrame);
+  assert.deepEqual(session.statusCalls, [first]);
+
+  session.setTuiMode("regular");
+  assert.deepEqual(session.lines(), []);
+  assert.equal(clock.activeIntervals, 1);
+  const beforeSecondPoll = session.renderRequests;
+  await clock.advance(3_920);
+  assert.equal(session.renderRequests, beforeSecondPoll);
+  assert.deepEqual(session.statusCalls, [first, first]);
+  session.shutdown();
+  assert.equal(clock.activeIntervals, 0);
+  assert.deepEqual(session.emitted, [
+    { channel: ACTIVITY, data: { active: true } }, { channel: HERDR, data: { active: true } },
+    { channel: ACTIVITY, data: { active: false } }, { channel: HERDR, data: { active: false } },
+  ]);
+});
+
+
+test("same-session reload rechecks only the snapshot, includes tasks older than the history limit, and preserves display", async (t) => {
+  const history = sessionHistory();
+  for (let i = 0; i < 220; i++) history.filler();
+  const old = startSession(t, { history });
+  await waitUntil(() => history.reads >= 200);
+  await nextTurn();
+  old.bashResult({ task_id: first }, { command: "old command", description: "Preserved description" });
+  old.bashResult({ task_id: second }, { command: "already done" });
+  old.shutdown("reload");
+  const reads = history.reads;
+  const restored = startSession(t, { history, reason: "reload", idle: true, initialStatuses: new Map([[first, running], [second, completed]]) });
+  assert.deepEqual(restored.emitted, []);
+  await waitUntil(() => restored.statusCalls.length === 2);
+  await nextTurn();
+  assert.equal(history.reads, reads);
+  assert.deepEqual(restored.statusCalls, [first, second]);
+  assert.deepEqual(restored.emitted, [{ channel: ACTIVITY, data: { active: true } }]);
+  assert.match(restored.lines().join("\n"), /Preserved description\n.*old command/);
+  assert.doesNotMatch(restored.lines().join("\n"), /already done/);
+});
+
+test("re-enabling after a disabled reload merges the stale snapshot with new history", async (t) => {
+  const history = sessionHistory();
+  const old = startSession(t, { history });
+  await nextTurn();
+  old.bashResult({ task_id: first }, { command: "known before disabling" });
+  old.shutdown("reload");
+  writeConfig('{"emitEvents":false,"showWidget":false}');
+  const disabled = startSession(t, { history, reason: "reload", idle: true });
+  history.record(second, "started while off");
+  disabled.shutdown("reload");
+  assert.deepEqual(disabled.statusCalls, []);
+  writeConfig('{}');
+  const restored = startSession(t, { history, reason: "reload", idle: true, initialStatuses: new Map([[first, running], [second, running]]) });
+  await waitUntil(() => restored.lines().join("\n").includes("started while off"));
+  assert.deepEqual(restored.statusCalls, [first, second]);
+  assert.match(restored.lines().join("\n"), /known before disabling/);
+  assert.deepEqual(restored.emitted, [{ channel: ACTIVITY, data: { active: true } }]);
+});
+
+test("history restore bounds entry reads, probes every retained distinct ID serially and yields between probes", async (t) => {
+  const history = sessionHistory();
+  history.record(first, "beyond the search window");
+  for (let i = 0; i < 220; i++) history.filler();
+  const ids = Array.from({ length: 25 }, (_, i) => `bash-${(i + 100).toString(16)}`);
+  for (const id of ids) history.record(id, `command ${id}`);
+  history.record(ids[24], "duplicate");
+  history.record(second, "inline", { task_id: second, duration_ms: 5 });
+  let finish!: (result: unknown) => void;
+  const gate = new Promise((resolve) => { finish = resolve; });
+  const restored = startSession(t, { history, idle: true, initialStatuses: new Map<string, unknown>([
+    ...ids.map((id) => [id, completed] as const), [ids[24], gate], [ids[23], running],
+  ]) });
+  await waitUntil(() => restored.statusCalls.length > 0);
+  await nextTurn();
+  assert.deepEqual(restored.statusCalls, [ids[24]]);
+  assert.equal(history.reads, 200);
+  assert.deepEqual(restored.emitted, []);
+  restored.setIdle(false);
+  finish(completed);
+  await nextTurn();
+  assert.deepEqual(restored.statusCalls, [ids[24]]);
+  restored.setIdle(true);
+  restored.settled();
+  await waitUntil(() => restored.statusCalls.length > 1);
+  assert.ok(restored.statusCalls.length < ids.length);
+  await waitUntil(() => restored.statusCalls.length === ids.length);
+  assert.deepEqual(restored.statusCalls, [...ids].reverse());
+  assert.match(restored.lines().join("\n"), new RegExp(`command ${ids[23]}`));
+});
+
+test("a second reload retries in-flight recovery without publishing its old reply", async (t) => {
+  const history = sessionHistory();
+  history.record(first, "restore in progress");
+  let finish!: (result: unknown) => void;
+  const gate = new Promise((resolve) => { finish = resolve; });
+  const old = startSession(t, { history, idle: true, initialStatuses: new Map([[first, gate]]) });
+  await waitUntil(() => old.statusCalls.length === 1);
+  old.shutdown("reload");
+  finish(running);
+  await nextTurn();
+  assert.deepEqual(old.emitted, []);
+  const reads = history.reads;
+  const restored = startSession(t, { history, reason: "reload", idle: true, initialStatuses: new Map([[first, running]]) });
+  await waitUntil(() => restored.emitted.length === 1);
+  assert.equal(history.reads, reads);
+  assert.deepEqual(restored.statusCalls, [first]);
+  assert.match(restored.lines().join("\n"), /restore in progress/);
+});
+
+test("history restore keeps widget and event switches independent", async (t) => {
+  for (const [emitEvents, showWidget] of [[true, false], [false, true]]) {
+    writeConfig(JSON.stringify({ emitEvents, showWidget }));
+    const history = sessionHistory();
+    history.record(first, "restored command");
+    const restored = startSession(t, { history, idle: true, initialStatuses: new Map([[first, running]]) });
+    await waitUntil(() => restored.statusCalls.length === 1);
+    await nextTurn();
+    assert.equal(restored.emitted.some(({ channel }) => channel === ACTIVITY), emitEvents);
+    assert.equal(restored.lines().join("\n").includes("restored command"), showWidget);
+    restored.shutdown();
+  }
+});
+
+
+test("a delayed restore reply does not drop a due normal poll or overlap it", async (t) => {
+  const clock = controlClock(t);
+  const history = sessionHistory();
+  history.record(first, "older restore ID");
+  history.record(second, "newer restore ID");
+  const live = "bash-12345";
+  let finish!: (result: unknown) => void;
+  const gate = new Promise((resolve) => { finish = resolve; });
+  const session = startSession(t, { history, idle: true, initialStatuses: new Map<string, unknown>([[second, gate], [first, completed], [live, running]]) });
+  await waitUntil(() => session.statusCalls.length === 1);
+  session.bashResult({ task_id: live }, { command: "live handoff" });
+  await clock.advance(4_000);
+  assert.deepEqual(session.statusCalls, [second]);
+  finish(completed);
+  await waitUntil(() => session.statusCalls.length === 3);
+  assert.deepEqual(session.statusCalls, [second, live, first]);
+});
+
+test("an interrupted scan yields before reading the remaining entries and is retried on reload", async (t) => {
+  const history = sessionHistory();
+  history.record(first, "discover after rescan");
+  for (let i = 0; i < 50; i++) history.filler();
+  // Simulate expensive entries without depending on the machine's speed.
+  let now = 0;
+  t.mock.method(performance, "now", () => ++now);
+  const interrupted = startSession(t, { history, idle: true });
+  await nextTurn();
+  assert.ok(history.reads > 1 && history.reads < 52);
+  interrupted.shutdown("reload");
+  const reads = history.reads;
+  await nextTurn();
+  assert.equal(history.reads, reads);
+  assert.deepEqual(interrupted.statusCalls, []);
+  const restored = startSession(t, { history, reason: "reload", idle: true, initialStatuses: new Map([[first, running]]) });
+  await waitUntil(() => restored.emitted.length === 1);
+  assert.deepEqual(restored.statusCalls, [first]);
+});
+
+
+test("a background result at the edge of the history window is checked even without its original call", async (t) => {
+  const history = sessionHistory();
+  history.record(first, "outside the history window");
+  for (let i = 0; i < 199; i++) history.filler();
+  const session = startSession(t, { history, idle: true, initialStatuses: new Map([[first, running]]) });
+  await waitUntil(() => session.emitted.length === 1);
+  assert.equal(history.reads, 200);
+  assert.deepEqual(session.statusCalls, [first]);
+  assert.deepEqual(session.emitted, [{ channel: ACTIVITY, data: { active: true } }]);
+  assert.deepEqual(session.lines(), []);
+});
+
+
+test("reloading after tree navigation discovers the newly selected branch even when the previous scan finished", async (t) => {
+  const history = sessionHistory();
+  history.record(first, "handoff on another branch");
+  const otherLeaf = history.getLeafId();
+  history.branch(null);
+  history.filler();
+  const original = startSession(t, { history, idle: true });
+  await nextTurn();
+  assert.equal(history.reads, 1);
+  await original.branch(otherLeaf);
+  original.shutdown("reload");
+  const restored = startSession(t, { history, reason: "reload", idle: true, initialStatuses: new Map([[first, running]]) });
+  await waitUntil(() => restored.emitted.length === 1);
+  assert.match(restored.lines().join("\n"), /handoff on another branch/);
+  assert.deepEqual(restored.statusCalls, [first]);
+});
+
+test("tree navigation during discovery cancels the old scan and leaves the next reload free to read the new branch", async (t) => {
+  const history = sessionHistory();
+  history.record(first, "first branch");
+  const firstLeaf = history.getLeafId();
+  history.branch(null);
+  history.record(second, "old branch");
+  const original = startSession(t, { history, idle: true, initialStatuses: new Map([[second, running]]) });
+  await original.branch(firstLeaf);
+  await nextTurn();
+  await nextTurn();
+  assert.deepEqual(original.statusCalls, []);
+  original.shutdown("reload");
+  const restored = startSession(t, { history, reason: "reload", idle: true, initialStatuses: new Map([[first, running]]) });
+  await waitUntil(() => restored.emitted.length === 1);
+  assert.deepEqual(restored.statusCalls, [first]);
+});
+
+test("unavailable AFT recovery does not poll; activating both tools resumes the retained IDs", async (t) => {
+  const clock = controlClock(t);
+  for (const tools of [{ statusCallable: false }, { helperActive: false }]) {
+    const history = sessionHistory();
+    history.record(first, "recover when tools return");
+    const session = startSession(t, { ...tools, history, idle: true, initialStatuses: new Map([[first, running]]) });
+    await nextTurn();
+    assert.equal(clock.activeIntervals, 0);
+    await clock.advance(64_000);
+    assert.deepEqual(session.statusCalls, []);
+    assert.deepEqual(session.emitted, []);
+    session.selectTools(true, true);
+    await waitUntil(() => session.emitted.length === 1);
+    assert.deepEqual(session.statusCalls, [first]);
+    session.shutdown();
+  }
+});
+
+test("history fills missing snapshot display without probing the same ID again", async (t) => {
+  const history = sessionHistory();
+  history.record(first, "original invocation");
+  const resultLeaf = history.getLeafId();
+  for (let i = 0; i < 199; i++) history.filler();
+  const original = startSession(t, { history, idle: true, initialStatuses: new Map([[first, running]]) });
+  await waitUntil(() => original.emitted.length === 1);
+  assert.deepEqual(original.lines(), []);
+  original.shutdown("reload");
+  history.branch(resultLeaf);
+  const restored = startSession(t, { history, reason: "reload", idle: true, initialStatuses: new Map([[first, running]]) });
+  await waitUntil(() => restored.lines().join("\n").includes("original invocation"));
+  assert.deepEqual(restored.statusCalls, [first]);
+});
+
+test("an unrelated recovery expiry does not hide a newly uncertain visible task", async (t) => {
+  const clock = controlClock(t);
+  const history = sessionHistory();
+  history.record(second, "never confirmed");
+  let finishRecovery!: (result: unknown) => void;
+  const initial = new Promise((resolve) => { finishRecovery = resolve; });
+  const session = startSession(t, { history, idle: true, initialStatuses: new Map<string, unknown>([[first, running], [second, initial]]) });
+  await waitUntil(() => session.statusCalls.length === 1);
+  await clock.advance(1_000);
+  finishRecovery({ success: false });
+  session.bashResult({ task_id: first }, { command: "visible" });
+  await nextTurn();
+  await clock.advance(58_000);
+  let finishNormal!: (result: unknown) => void;
+  session.statuses.set(first, new Promise((resolve) => { finishNormal = resolve; }));
+  await clock.advance(1_000);
+  assert.equal(session.statusCalls.at(-1), first);
+  await clock.advance(1_000);
+  finishNormal({ success: false });
+  await waitUntil(() => session.notices.some(({ message }) => message.includes("Could not restore")));
+  assert.match(session.lines().join("\n"), /\? .*visible/);
+});
+
+test("fresh forks do not query inherited handoffs and do not consume another context's snapshot", async (t) => {
+  const originalHistory = sessionHistory();
+  const original = startSession(t, { history: originalHistory });
+  original.bashResult({ task_id: second }, { command: "original session task" });
+  original.shutdown("reload");
+  const inherited = sessionHistory();
+  inherited.record(first, "inherited command");
+  const fork = startSession(t, { history: inherited, reason: "fork", idle: true, initialStatuses: new Map([[first, running], [second, running]]) });
+  await nextTurn();
+  await nextTurn();
+  assert.equal(inherited.reads, 0);
+  assert.deepEqual(fork.statusCalls, []);
+  assert.deepEqual(fork.emitted, []);
+  const other = startSession(t, { reason: "reload", idle: true, initialStatuses: new Map([[second, running]]) });
+  await nextTurn();
+  assert.deepEqual(other.statusCalls, []);
+  const restored = startSession(t, { history: originalHistory, reason: "reload", idle: true, initialStatuses: new Map([[second, running]]) });
+  await waitUntil(() => restored.emitted.length === 1);
+  assert.deepEqual(restored.statusCalls, [second]);
+  assert.match(restored.lines().join("\n"), /original session task/);
+});
+
+
+test("reload after Pi switches the leaf need not wait for preceding session_tree listeners", async (t) => {
+  const history = sessionHistory();
+  history.record(first, "handoff on selected branch");
+  const otherLeaf = history.getLeafId();
+  history.branch(null);
+  history.filler();
+  const original = startSession(t, { history, idle: true });
+  await nextTurn();
+  let release!: () => void;
+  const listener = new Promise<void>((resolve) => { release = resolve; });
+  const navigation = original.branch(otherLeaf, listener);
+  try {
+    original.shutdown("reload");
+    const restored = startSession(t, { history, reason: "reload", idle: true, initialStatuses: new Map([[first, running]]) });
+    await waitUntil(() => restored.emitted.length === 1);
+    assert.match(restored.lines().join("\n"), /handoff on selected branch/);
+    assert.deepEqual(restored.statusCalls, [first]);
+  } finally {
+    release();
+    await navigation;
+  }
+});
