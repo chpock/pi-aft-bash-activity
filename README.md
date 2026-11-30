@@ -8,13 +8,14 @@ The extension sends `aft-bash:background-activity` when it starts tracking the f
 
 ## Background task widget
 
-In fullscreen mode, the widget shows the command Pi ran and how long it has been in the background. If Pi supplied a description, it appears above the command:
+In fullscreen mode, the widget shows how long each task has been in the background. The command appears below the description or `<no description>` if Pi did not supply one:
 
 ```text
 ● AFT Bash tasks
 ├─ ⠋ 2m 14s  Check the frontend production build
 │  └─ npm run build
-└─ ⠋ 8s      cargo test --workspace
+└─ ⠋ 8s      <no description>
+   └─ cargo test --workspace
 ```
 
 The timers keep updating while Pi is idle. The widget disappears when there are no tasks to show.

@@ -66,15 +66,13 @@ function prepareTree(tasks: readonly VisibleTask[], width: number, theme: Theme,
     } else if (visibleWidth(prefix) >= width) {
       line = `${branch}${time}`;
     } else {
-      const text = description ? theme.fg("text", description) : theme.fg("mdCode", command);
+      const text = theme.fg("text", description ?? "<no description>");
       line = truncateToWidth(`${prefix}${text}`, width, "…");
     }
     // The frames all occupy one cell. Replace only the spinner slot, never matching text in a command.
     lines.push(line[offset] === glyph ? { before: line.slice(0, offset), after: line.slice(offset + glyph.length) } : line);
-    if (description) {
-      const childBranch = theme.fg("dim", last ? "   └─" : "│  └─");
-      lines.push(truncateToWidth(`${childBranch} ${theme.fg("mdCode", command)}`, width, "…"));
-    }
+    const childBranch = theme.fg("dim", last ? "   └─" : "│  └─");
+    lines.push(truncateToWidth(`${childBranch} ${theme.fg("mdCode", command)}`, width, "…"));
   });
   return { width, lines, nextElapsedChange };
 }

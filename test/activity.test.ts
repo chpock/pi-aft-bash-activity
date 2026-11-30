@@ -484,7 +484,7 @@ test("invalid or unreadable config reports an error and uses both defaults", (t)
   }
 });
 
-test("widget uses invocation text and draws one task branch with optional description", async (t) => {
+test("widget puts the command below the description or placeholder for every task", async (t) => {
   const clock = controlClock(t);
   const session = startSession(t, { idle: true });
   assert.deepEqual(session.lines(), []);
@@ -495,7 +495,8 @@ test("widget uses invocation text and draws one task branch with optional descri
     "● AFT Bash tasks",
     "├─ ⠋ 0s  Build frontend",
     "│  └─ npm run build",
-    "└─ ⠋ 0s  cargo test --workspace",
+    "└─ ⠋ 0s  <no description>",
+    "   └─ cargo test --workspace",
   ]);
   const initial = session.lines();
   const renders = session.renderRequests;
@@ -512,18 +513,21 @@ test("widget uses invocation text and draws one task branch with optional descri
     "● AFT Bash tasks",
     "├─ ◌ 4s  Build frontend",
     "│  └─ npm run build",
-    "└─ ◌ 4s  cargo test --workspace",
+    "└─ ◌ 4s  <no description>",
+    "   └─ cargo test --workspace",
   ]);
   await clock.advance(1_000);
   assert.match(session.lines()[1], /5s  Build frontend$/);
-  assert.match(session.lines()[3], /5s  cargo test --workspace$/);
+  assert.match(session.lines()[3], /5s  <no description>$/);
   assert.deepEqual(session.statusCalls, [first, second]);
 
   session.statuses.set(first, { success: true, status: "completed" });
   await clock.advance(3_000);
-  assert.deepEqual(session.lines().slice(0, 1), ["● AFT Bash tasks"]);
-  assert.equal(session.lines().length, 2);
-  assert.match(session.lines()[1], /^└─ .*cargo test --workspace$/);
+  assert.deepEqual(session.lines().map((line) => line.replace(/[\u2800-\u28ff]/gu, "◌")), [
+    "● AFT Bash tasks",
+    "└─ ◌ 8s  <no description>",
+    "   └─ cargo test --workspace",
+  ]);
   assert.deepEqual(session.emitted, [{ channel: ACTIVITY, data: { active: true } }]);
 
   session.statuses.set(second, { success: true, status: "completed" });
@@ -544,15 +548,15 @@ test("widget freezes uncertain time, resumes from the same handoff on recovery, 
   const session = startSession(t, { idle: true });
   session.bashResult({ task_id: first }, { command: "sleep 120" });
   await clock.advance(4_000);
-  assert.match(session.lines()[1], /4s\?  sleep 120$/);
+  assert.match(session.lines().join("\n"), /4s\?  <no description>\n   └─ sleep 120$/);
   await clock.advance(4_000);
-  assert.match(session.lines()[1], /4s\?  sleep 120$/);
+  assert.match(session.lines().join("\n"), /4s\?  <no description>\n   └─ sleep 120$/);
   session.statuses.set(first, { success: true, status: "running" });
   await clock.advance(8_000);
-  assert.match(session.lines()[1], /16s  sleep 120$/);
+  assert.match(session.lines().join("\n"), /16s  <no description>\n   └─ sleep 120$/);
   session.statuses.delete(first);
   await clock.advance(4_000);
-  assert.match(session.lines()[1], /20s\?  sleep 120$/);
+  assert.match(session.lines().join("\n"), /20s\?  <no description>\n   └─ sleep 120$/);
   await clock.advance(60_000);
   assert.deepEqual(session.lines(), []);
   assert.deepEqual(session.emitted.map(({ data }) => data), [{ active: true }, { active: false }]);
@@ -563,19 +567,19 @@ test("busy Pi shows independent elapsed times starting at each task handoff with
   const session = startSession(t);
   await clock.advance(8_000);
   session.bashResult({ task_id: first }, { command: "first command" });
-  assert.match(session.lines()[1], /0s  first command$/);
+  assert.match(session.lines().join("\n"), /0s  <no description>\n   └─ first command$/m);
   await clock.advance(5_000);
   session.bashResult({ task_id: second }, { command: "second command" });
-  assert.match(session.lines()[1], /5s  first command$/);
-  assert.match(session.lines()[2], /0s  second command$/);
+  assert.match(session.lines().join("\n"), /5s  <no description>\n│  └─ first command$/m);
+  assert.match(session.lines().join("\n"), /0s  <no description>\n   └─ second command$/m);
   const redraws = session.renderRequests;
   await clock.advance(60_000);
   assert.ok(session.renderRequests > redraws);
-  assert.match(session.lines()[1], /1m 05s  first command$/);
-  assert.match(session.lines()[2], /1m 00s  second command$/);
+  assert.match(session.lines().join("\n"), /1m 05s  <no description>\n│  └─ first command$/m);
+  assert.match(session.lines().join("\n"), /1m 00s  <no description>\n   └─ second command$/m);
   await clock.advance(3_600_000);
-  assert.match(session.lines()[1], /1h 01m 05s  first command$/);
-  assert.match(session.lines()[2], /1h 01m 00s  second command$/);
+  assert.match(session.lines().join("\n"), /1h 01m 05s  <no description>\n│  └─ first command$/m);
+  assert.match(session.lines().join("\n"), /1h 01m 00s  <no description>\n   └─ second command$/m);
   assert.deepEqual(session.statusCalls, []);
 });
 
@@ -594,7 +598,8 @@ test("widget uses theme roles for the tree, text, and status without changing li
     fg("toolTitle", bold("● AFT Bash tasks")),
     `${fg("dim", "├─")} ${fg("accent", "⠋")} ${fg("muted", "0s")}  ${fg("text", "Build frontend")}`,
     `${fg("dim", "│  └─")} ${fg("mdCode", "printf '🙂界'")}`,
-    `${fg("dim", "└─")} ${fg("accent", "⠋")} ${fg("muted", "0s")}  ${fg("mdCode", "cargo test --workspace")}`,
+    `${fg("dim", "└─")} ${fg("accent", "⠋")} ${fg("muted", "0s")}  ${fg("text", "<no description>")}`,
+    `${fg("dim", "   └─")} ${fg("mdCode", "cargo test --workspace")}`,
   ]);
   const narrow = session.lines(16);
   assert.ok(narrow.every((line) => visibleWidth(line) <= 16));
@@ -608,7 +613,7 @@ test("widget uses theme roles for the tree, text, and status without changing li
   assert.ok(uncertain.includes(`${fg("muted", "4s")}${fg("warning", "?")}`));
   assert.ok(!live.includes(fg("warning", "?")));
   assert.match(stripTerminalSequences(uncertain), /4s\?  Build frontend$/);
-  assert.match(stripTerminalSequences(live), /4s {3}cargo test --workspace$/);
+  assert.match(stripTerminalSequences(live), /4s {3}<no description>$/);
 });
 
 test("spinner frames reuse the tree until visible tasks, elapsed seconds, width or theme change", async (t) => {
@@ -642,7 +647,7 @@ test("spinner frames reuse the tree until visible tasks, elapsed seconds, width 
   assert.equal(builds, 2);
   await clock.advance(250);
   session.bashResult({ task_id: second }, { command: "echo second" });
-  assert.match(session.lines()[3], /0s  echo second$/);
+  assert.match(stripTerminalSequences(session.lines().join("\n")), /0s  <no description>\n   └─ echo second$/);
   assert.equal(builds, 3);
   assert.ok(session.lines(8).every((line) => visibleWidth(line) <= 8));
   assert.equal(builds, 4);
@@ -657,10 +662,10 @@ test("spinner frames reuse the tree until visible tasks, elapsed seconds, width 
   assert.equal(builds, 6);
   await clock.advance(750);
   assert.match(stripTerminalSequences(session.lines()[1]), /2s  Print ⠋$/);
-  assert.match(stripTerminalSequences(session.lines()[3]), /0s  echo second$/);
+  assert.match(stripTerminalSequences(session.lines().join("\n")), /0s  <no description>\n   └─ echo second$/);
   assert.equal(builds, 7);
   await clock.advance(250);
-  assert.match(stripTerminalSequences(session.lines()[3]), /1s  echo second$/);
+  assert.match(stripTerminalSequences(session.lines().join("\n")), /1s  <no description>\n   └─ echo second$/);
   assert.equal(builds, 8);
 });
 
@@ -675,24 +680,24 @@ test("a frozen clock and unchanged status checks do not rebuild the tree", async
   session.bashResult({ task_id: first }, { command: "sleep 120" });
   session.statuses.set(first, { success: true, status: "running" });
   await clock.advance(3_960);
-  assert.match(session.lines()[1], /3s  sleep 120$/);
+  assert.match(session.lines().join("\n"), /3s  <no description>\n   └─ sleep 120$/);
   await clock.advance(40);
-  assert.match(session.lines()[1], /4s  sleep 120$/);
+  assert.match(session.lines().join("\n"), /4s  <no description>\n   └─ sleep 120$/);
   assert.equal(builds, 2);
   assert.deepEqual(session.statusCalls, [first]);
   session.statuses.delete(first);
   await clock.advance(4_000);
   const frozen = session.lines();
-  assert.match(frozen[1], /8s\?  sleep 120$/);
+  assert.match(frozen.join("\n"), /8s\?  <no description>\n   └─ sleep 120$/);
   assert.equal(builds, 3);
   await clock.advance(12_080);
-  assert.match(session.lines()[1], /8s\?  sleep 120$/);
+  assert.match(session.lines().join("\n"), /8s\?  <no description>\n   └─ sleep 120$/);
   assert.notEqual(session.lines()[1], frozen[1]);
   assert.equal(builds, 3);
   assert.deepEqual(session.statusCalls, [first, first, first]);
   session.statuses.set(first, { success: true, status: "running" });
   await clock.advance(11_920);
-  assert.match(session.lines()[1], /32s  sleep 120$/);
+  assert.match(session.lines().join("\n"), /32s  <no description>\n   └─ sleep 120$/);
   assert.equal(builds, 4);
 });
 
@@ -703,13 +708,13 @@ test("widget fits single lines in a narrow pane without hiding tasks", async (t)
     session.bashResult({ task_id: `bash-${i.toString(16)}` }, { command: `echo ${i}\u2028🙂界\x1b[31m\nlong\x1b[0m` });
   }
   const full = session.lines();
-  assert.equal(full.length, 12);
-  assert.match(full[1], /echo 0 🙂界 long$/);
+  assert.equal(full.length, 23);
+  assert.equal(full[2], "│  └─ echo 0 🙂界 long");
   assert.doesNotMatch(full.join(""), /[\x1b\u2028\n]/u);
   const narrow = session.lines(16);
   assert.equal(narrow.length, full.length);
-  assert.match(narrow[1], /^├─ ⠋ 0s  echo/);
-  assert.match(stripTerminalSequences(narrow[1]), /…$/);
+  assert.match(stripTerminalSequences(narrow[1]), /^├─ ⠋ 0s  <no.*…$/);
+  assert.match(stripTerminalSequences(narrow[2]), /^│  └─ echo 0.*…$/);
   assert.ok(narrow.every((line) => visibleWidth(line) <= 16));
   const tiny = session.lines(1);
   assert.equal(tiny.length, full.length);
@@ -738,7 +743,7 @@ test("shutdown disposes animation and a pending status reply cannot restore the 
   session.statuses.set(first, reply);
   await clock.advance(4_000);
   assert.deepEqual(session.statusCalls, [first]);
-  assert.equal(session.lines().length, 2);
+  assert.equal(session.lines().length, 3);
   session.shutdown();
   assert.deepEqual(session.lines(), []);
   const stoppedRenders = session.renderRequests;
@@ -759,7 +764,8 @@ test("widget removes complete terminal sequences without swallowing later comman
   });
   assert.deepEqual(session.lines().map(stripTerminalSequences), [
     "● AFT Bash tasks",
-    "└─ ⠋ 0s  printf more text",
+    "└─ ⠋ 0s  <no description>",
+    "   └─ printf more text",
   ]);
 });
 
@@ -772,7 +778,7 @@ test("host widget disposal before reload shutdown is not undone by a pending pol
   session.statuses.set(first, reply);
   await clock.advance(4_000);
   assert.deepEqual(session.statusCalls, [first]);
-  assert.match(session.lines()[1], /sleep 120$/);
+  assert.match(session.lines()[2], /sleep 120$/);
   assert.equal(clock.activeIntervals, 2);
   session.clearWidgets();
   assert.equal(clock.activeIntervals, 1);
@@ -794,7 +800,7 @@ test("ordinary empty-state removal permits a later handoff to show the widget ag
   await clock.advance(4_000);
   assert.deepEqual(session.lines(), []);
   session.bashResult({ task_id: second }, { command: "sleep 120" });
-  assert.match(session.lines()[1], /sleep 120$/);
+  assert.match(session.lines()[2], /sleep 120$/);
 });
 
 
@@ -1084,7 +1090,7 @@ test("an unrelated recovery expiry does not hide a newly uncertain visible task"
   await clock.advance(1_000);
   finishNormal({ success: false });
   await waitUntil(() => session.notices.some(({ message }) => message.includes("Could not restore")));
-  assert.match(session.lines().join("\n"), /\? .*visible/);
+  assert.match(session.lines().join("\n"), /\?  <no description>\n   └─ visible$/);
 });
 
 test("fresh forks do not query inherited handoffs and do not consume another context's snapshot", async (t) => {

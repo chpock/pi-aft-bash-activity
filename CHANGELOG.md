@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Show `<no description>` for tasks without a description and keep their commands on a separate line in the widget.
+
 ## [0.1.0]
 
 ### Added
