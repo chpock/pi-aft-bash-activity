@@ -19,7 +19,7 @@ export function isBashTaskId(value: unknown): value is string {
 }
 type Candidate = {
   display?: TaskDisplay; unknownSince?: number; nextCheckAt: number; lastStatusError?: string;
-  loggedLive?: string; unchanged?: number; lastIssue?: string;
+  snapshotNext?: boolean; loggedLive?: string; unchanged?: number; lastIssue?: string;
 };
 
 type TrackerOptions = {
@@ -52,7 +52,7 @@ function journalToken(value: unknown, allowed: Set<string>): string {
   return value == null || value === "" ? "none" : typeof value === "string" && allowed.has(value) ? value : "other";
 }
 const ERROR_CODES = new Set(["ABORT_ERR", "ENOENT", "EACCES", "EPERM", "ETIMEDOUT", "ECONNREFUSED", "ECONNRESET", "EPIPE", "EIO", "ENOSPC", "EINVAL",
-  "not_found", "task_not_found", "invalid_request", "permission_denied", "permission_required", "cancelled", "timeout", "transport_unavailable"]);
+  "not_found", "task_not_found", "artifact_refused", "invalid_request", "permission_denied", "permission_required", "cancelled", "timeout", "transport_unavailable"]);
 
 export function createActivityTracker({ pi, isIdle, reportError, debug, prepareDisplay, onChange }: TrackerOptions) {
   let statusTool: ToolLoadout["callable"][number] | undefined;
@@ -214,6 +214,8 @@ export function createActivityTracker({ pi, isIdle, reportError, debug, prepareD
         if (startedAt < candidate.nextCheckAt) continue;
 
         const phase = restoring ? "recovery" : "tracked";
+        const snapshot = candidate.snapshotNext === true;
+        let errorCode: unknown;
         let issue: string | undefined;
         let status: unknown;
         let statusError: string | undefined;
@@ -223,17 +225,17 @@ export function createActivityTracker({ pi, isIdle, reportError, debug, prepareD
             polling = restoring ? "recovery" : "tracked";
             if (debug) {
               checking = { id, phase, at: startedAt, slow: false };
-              if (restoring || candidate.loggedLive === undefined) debug(`status.request id=${id} phase=${phase}`);
+              if (restoring || candidate.loggedLive === undefined) debug(`status.request id=${id} phase=${phase} query=${snapshot ? "snapshot" : "eof"}`);
             }
-            // AFT clamps the offset to EOF and skips PTY screen replay in paging mode.
-            const reply = await tool.execute(`${NAME}-${id}`, {
-              task_id: id,
-              output_mode: "raw",
-              output_offset: Number.MAX_SAFE_INTEGER,
+            if (snapshot) candidate.snapshotNext = false;
+            // EOF paging avoids replaying a healthy PTY; an ordinary snapshot can outlive its output file.
+            const reply = await tool.execute(`${NAME}-${id}`, snapshot ? { task_id: id } : {
+              task_id: id, output_mode: "raw", output_offset: Number.MAX_SAFE_INTEGER,
             });
             const details = fields(reply?.details);
             if (reply?.isError || details?.success === false) {
-              if (debug) issue = `outcome=tool_error code=${journalToken(details?.code, ERROR_CODES)}`;
+              errorCode = details?.code;
+              if (debug) issue = `outcome=tool_error code=${journalToken(errorCode, ERROR_CODES)}`;
               statusError = `bash_status returned an error (code=${diagnosticToken(details?.code)})`;
             } else if (details?.success !== true) {
               issue = "outcome=missing_success";
@@ -247,7 +249,8 @@ export function createActivityTracker({ pi, isIdle, reportError, debug, prepareD
             statusError = statusTool ? "loadout helper is inactive" : "no callable AFT bash_status";
           }
         } catch (error) {
-          if (debug) issue = `outcome=exception error=${journalToken(fields(error)?.name, ERROR_NAMES)} code=${journalToken(fields(error)?.code, ERROR_CODES)}`;
+          errorCode = fields(error)?.code;
+          if (debug) issue = `outcome=exception error=${journalToken(fields(error)?.name, ERROR_NAMES)} code=${journalToken(errorCode, ERROR_CODES)}`;
           statusError = `bash_status failed (${errorLabel(error)})`;
         }
         const slow = checking?.slow;
@@ -270,6 +273,13 @@ export function createActivityTracker({ pi, isIdle, reportError, debug, prepareD
           }
         }
         if (ignored) continue;
+        if (!snapshot && errorCode === "artifact_refused") {
+          // Leave the snapshot due without extending the deadline for an unconfirmed status.
+          candidate.snapshotNext = true;
+          candidate.unknownSince ??= performance.now();
+          if (!restoring) syncTasks();
+          continue;
+        }
         if (terminal) {
           queue.delete(id);
           if (status === "fate_unknown") {

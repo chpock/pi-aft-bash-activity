@@ -113,7 +113,7 @@ const completed = { success: true, status: "completed" };
 function startSession(t: TestContext, {
   herdr = false, mode = "tui", tuiMode = "fullscreen", worker = false, bridge, idle = false, reason = "startup",
   bashPath = aftPath, statusPath = aftPath, statusCallable = true, helperActive = true,
-  history = sessionHistory(), initialStatuses = new Map(), cwd = "/test",
+  history = sessionHistory(), initialStatuses = new Map(), readStatus, cwd = "/test",
   theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text },
 }: {
   herdr?: boolean;
@@ -130,6 +130,7 @@ function startSession(t: TestContext, {
   helperActive?: boolean;
   history?: ReturnType<typeof sessionHistory>;
   initialStatuses?: Map<unknown, unknown>;
+  readStatus?: (params: { task_id: string; output_offset?: number; stderr_offset?: number; output_mode?: string }) => unknown;
   theme?: { fg(color: string, text: string): string; bold(text: string): string };
 } = {}) {
   setEnv(t, {
@@ -174,9 +175,9 @@ function startSession(t: TestContext, {
     description: "Return task status",
     parameters: {},
     execute: async (_callId, params) => {
-      const id = (params as { task_id: string }).task_id;
-      statusCalls.push(id);
-      const value = statuses.get(id);
+      const request = params as { task_id: string };
+      statusCalls.push(request.task_id);
+      const value = readStatus ? await readStatus(request) : statuses.get(request.task_id);
       if (value instanceof Error) throw value;
       return { content: [], details: await value };
     },
@@ -1280,6 +1281,168 @@ test("a journal explains disabled tracking without activating it; separate opens
     assert.match(log, /tracking.disabled/);
     assert.match(log, /session.end reason=quit/);
   }
+});
+
+test("cold recovery confirms retained task statuses when AFT no longer has the output", async (t) => {
+  const clock = controlClock(t);
+  writeConfig('{"debugLogging":true}');
+  const history = sessionHistory();
+  history.record(first, "finished successfully");
+  history.record(second, "finished with an error");
+  const confirmed: string[] = [];
+  const session = startSession(t, { history, idle: true, readStatus(request) {
+    if (request.output_offset !== undefined || request.stderr_offset !== undefined) {
+      if (request.task_id === first) throw Object.assign(new Error('PRIVATE_EXCEPTION'), { name: 'BridgeError', code: 'artifact_refused' });
+      return { success: false, code: 'artifact_refused', message: 'PRIVATE_ERROR_MESSAGE' };
+    }
+    confirmed.push(request.task_id);
+    return { success: true, status: request.task_id === first ? 'completed' : 'failed', output_preview: 'PRIVATE_OUTPUT' };
+  } });
+  await waitUntil(() => session.statusCalls.includes(first));
+  await clock.advance(72_000);
+  assert.deepEqual(confirmed.sort(), [first, second].sort());
+  assert.deepEqual(session.notices, []);
+  assert.deepEqual(session.emitted, []);
+  assert.deepEqual(session.lines(), []);
+  assert.equal(clock.activeIntervals, 0);
+  await session.shutdown();
+  const [log] = sessionLogs();
+  assert.match(log, /outcome=terminal status=completed/);
+  assert.match(log, /outcome=terminal status=failed/);
+  assert.match(log, /outcome=exception error=BridgeError code=artifact_refused/);
+  assert.match(log, /outcome=tool_error code=artifact_refused/);
+  assert.match(log, /status\.request .*phase=recovery query=snapshot/);
+  assert.doesNotMatch(log, /status\.expired|PRIVATE_/);
+});
+
+test("a missing output file does not release a live task or make healthy PTY polls replay output", async (t) => {
+  const clock = controlClock(t);
+  let fileMissing = false, terminal = false, fullPtyReads = 0;
+  const session = startSession(t, { readStatus(request) {
+    const paged = request.output_offset !== undefined;
+    if (fileMissing && paged) throw Object.assign(new Error(), { code: 'artifact_refused' });
+    if (!fileMissing && !paged) fullPtyReads++;
+    return { success: true, mode: 'pty', status: terminal ? 'completed' : 'running' };
+  } });
+  session.bashResult({ task_id: first }, { command: 'interactive fixture', pty: true });
+  await clock.advance(8_000);
+  fileMissing = true;
+  await clock.advance(4_000);
+  assert.match(session.lines()[1], /12s\?/);
+  await clock.advance(4_000);
+  assert.match(session.lines()[1], /16s\s+<no description>$/);
+  assert.deepEqual(session.emitted.map(({ data }) => data), [{ active: true }]);
+  assert.deepEqual(session.notices, []);
+  fileMissing = false;
+  await clock.advance(8_000);
+  assert.equal(fullPtyReads, 0);
+  fileMissing = true;
+  terminal = true;
+  await clock.advance(8_000);
+  assert.deepEqual(session.lines(), []);
+  assert.deepEqual(session.emitted.map(({ data }) => data), [{ active: true }, { active: false }]);
+});
+
+test("a recovery snapshot waits for Pi and the AFT helper after an in-flight output refusal", async (t) => {
+  const clock = controlClock(t);
+  const history = sessionHistory();
+  history.record(first, 'historical handoff');
+  let finish!: (result: object) => void;
+  const refusal = new Promise((resolve) => { finish = resolve; });
+  const requests: string[] = [];
+  const session = startSession(t, { history, idle: true, readStatus(request) {
+    const paged = request.output_offset !== undefined;
+    requests.push(paged ? 'page' : 'snapshot');
+    return paged ? refusal : completed;
+  } });
+  await waitUntil(() => requests.length === 1);
+  session.setIdle(false);
+  finish({ success: false, code: 'artifact_refused' });
+  await clock.advance(8_000);
+  session.selectTools(false, false);
+  session.setIdle(true);
+  session.settled();
+  await clock.advance(4_000);
+  assert.deepEqual(requests, ['page']);
+  session.selectTools(true, true);
+  await waitUntil(() => clock.activeIntervals === 0 && requests.length === 2);
+  assert.deepEqual(requests, ['page', 'snapshot']);
+  assert.deepEqual(session.notices, []);
+  assert.deepEqual(session.emitted, []);
+});
+
+test("a tracked task keeps its pending snapshot while the status helper is unavailable", async (t) => {
+  const clock = controlClock(t);
+  const session = startSession(t, { readStatus(request) {
+    if (request.output_offset !== undefined) return { success: false, code: 'artifact_refused' };
+    return new Promise((resolve) => {
+      const reply = setInterval(() => { clearInterval(reply); resolve(completed); }, 5_000);
+    });
+  } });
+  session.bashResult({ task_id: first }, { command: 'retained task' });
+  await clock.advance(4_000);
+  session.selectTools(false, true);
+  await clock.advance(48_000);
+  assert.deepEqual(session.statusCalls, [first]);
+  session.selectTools(true, true);
+  await clock.advance(16_000);
+  assert.ok(!session.notices.some(({ message }) => message.includes('Stopped tracking')),
+    'the first available check can confirm completion before the original deadline');
+  assert.deepEqual(session.statusCalls, [first, first]);
+  assert.deepEqual(session.lines(), []);
+  assert.deepEqual(session.emitted.map(({ data }) => data), [{ active: true }, { active: false }]);
+  assert.equal(clock.activeIntervals, 0);
+});
+
+test("a pending snapshot cannot extend the uncertainty deadline or revive an expired task", async (t) => {
+  const clock = controlClock(t);
+  let finish!: (result: object) => void;
+  const requests: string[] = [];
+  const session = startSession(t, { readStatus(request) {
+    const paged = request.output_offset !== undefined;
+    requests.push(paged ? 'page' : 'snapshot');
+    if (paged) return { success: false, code: 'artifact_refused' };
+    return new Promise((resolve) => { finish = resolve; });
+  } });
+  session.bashResult({ task_id: first }, { command: 'uncertain task' });
+  await clock.advance(8_000);
+  assert.deepEqual(requests, ['page', 'snapshot']);
+  assert.match(session.lines().join('\n'), /4s\?/);
+  await clock.advance(52_000);
+  assert.equal(session.notices.length, 0);
+  assert.deepEqual(session.emitted.map(({ data }) => data), [{ active: true }]);
+  await clock.advance(4_000);
+  assert.ok(session.notices.some(({ message }) => message.includes('Stopped tracking 1')));
+  finish(running);
+  await nextTurn();
+  assert.deepEqual(session.lines(), []);
+  assert.deepEqual(session.emitted.map(({ data }) => data), [{ active: true }, { active: false }]);
+  assert.equal(clock.activeIntervals, 0);
+});
+
+test("unavailable status still expires; only a structured artifact refusal warrants another request shape", async (t) => {
+  const clock = controlClock(t);
+  writeConfig('{"debugLogging":true}');
+  const history = sessionHistory();
+  history.record(first, 'missing output and unavailable status');
+  history.record(second, 'unrelated missing file');
+  const snapshots: { id: string; at: number }[] = [];
+  const session = startSession(t, { history, idle: true, readStatus(request) {
+    if (request.output_offset === undefined) snapshots.push({ id: request.task_id, at: performance.now() });
+    const code = request.task_id === second ? 'ENOENT' : 'artifact_refused';
+    throw Object.assign(new Error('artifact_refused'), { code });
+  } });
+  await waitUntil(() => session.statusCalls.includes(first));
+  await clock.advance(80_000);
+  assert.ok(snapshots.length >= 2);
+  assert.ok(snapshots.every(({ id }) => id === first));
+  assert.ok(snapshots.slice(1).every(({ at }, i) => at - snapshots[i].at >= 12_000), 'a refused snapshot must back off');
+  assert.deepEqual(session.emitted, []);
+  assert.ok(session.notices.some(({ message }) => message.includes('Could not restore')));
+  assert.equal(clock.activeIntervals, 0);
+  await session.shutdown();
+  const [log] = sessionLogs();
+  for (const id of [first, second]) assert.ok(log.includes(`status.expired id=${id} phase=recovery`));
 });
 
 test("cold journal attributes each failed recovery attempt and expiry without copying private AFT data", async (t) => {

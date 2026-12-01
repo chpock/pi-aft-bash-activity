@@ -6,6 +6,10 @@
 
 - Set `debugLogging` to `true` to record a rotating local journal of task tracking and recovery, findable by Pi session ID.
 
+### Fixed
+
+- Confirm task status without a false recovery warning when AFT has cleared the command output but retained the result.
+
 ## [0.1.1]
 
 ### Changed
