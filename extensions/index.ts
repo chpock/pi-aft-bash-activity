@@ -1,14 +1,23 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createRequire } from "node:module";
+import { VERSION, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createActivityTracker, LOADOUT_HELPER } from "./activity-tracker.ts";
 import { createActivityWidget, taskDisplay } from "./activity-widget.ts";
 import { loadConfig } from "./config.ts";
 import { createActivityEventPublisher } from "./events.ts";
+import { createDebugJournal } from "./debug-journal.ts";
 import { discoverHistory } from "./recovery-history.ts";
 import { saveSnapshot, takeSnapshot } from "./reload-snapshot.ts";
 
-const DEBUG = false;
 const NAME = "pi-aft-bash-activity";
+
+function extensionVersion(): string {
+  try {
+    const pkg = createRequire(import.meta.url)("../package.json");
+    if (pkg.name === NAME && typeof pkg.version === "string" && /^\d+\.\d+\.\d+$/.test(pkg.version)) return pkg.version;
+  } catch { /* A loose extension may have no package manifest. */ }
+  return "unknown";
+}
 
 function notify(ctx: ExtensionContext, line: string, type: "warning" | "error"): void {
   const time = new Date().toISOString().slice(11, 23);
@@ -19,6 +28,7 @@ export default function piAftBashActivity(pi: ExtensionAPI): void {
   if (process.env.MAGIC_CONTEXT_PI_SUBAGENT === "1") return;
 
   let tracker: ReturnType<typeof createActivityTracker> | undefined;
+  let journal: ReturnType<typeof createDebugJournal> | undefined;
   let endRecovery: ((reload: boolean) => void) | undefined;
   let invalidateHistory: (() => void) | undefined;
   let noteTreeSource: ((leaf: string | null) => void) | undefined;
@@ -27,17 +37,22 @@ export default function piAftBashActivity(pi: ExtensionAPI): void {
     if (ctx.mode !== "tui" || !ctx.hasUI) return;
     const reportError = (line: string) => notify(ctx, line, "error");
     const config = loadConfig(reportError);
-    if (!config.emitEvents && !config.showWidget) return;
-
-    // Pi coalesces adjacent info notifications, but appends each warning to the chat.
-    const debug = DEBUG ? (line: string) => notify(ctx, `debug: ${line}`, "warning") : undefined;
-    const publish = config.emitEvents
-      ? createActivityEventPublisher(pi.events, debug && ((line) => { if (tracker) debug(line); }))
-      : undefined;
+    if (config.debugLogging) {
+      const started = createDebugJournal(ctx.sessionManager.getSessionId(), (line) => {
+        if (journal === started) notify(ctx, line, "warning");
+      }, { startLine: `session.start reason=${event.reason} mode=${ctx.mode} emitEvents=${config.emitEvents} ` +
+          `showWidget=${config.showWidget} extension=${extensionVersion()} pi=${VERSION} node=${process.versions.node}` });
+      journal = started;
+    }
+    const debug = journal?.record;
+    if (!config.emitEvents && !config.showWidget) {
+      debug?.("tracking.disabled reason=widget_and_events_off");
+      return;
+    }
+    const publish = config.emitEvents ? createActivityEventPublisher(pi.events, debug) : undefined;
     let syncWidget: (() => void) | undefined;
     const current = createActivityTracker({
       pi,
-      reason: event.reason,
       isIdle: () => ctx.isIdle(),
       reportError,
       debug,
@@ -48,7 +63,7 @@ export default function piAftBashActivity(pi: ExtensionAPI): void {
       },
     });
     tracker = current;
-    if (config.showWidget) syncWidget = createActivityWidget(ctx.ui, current.tasks);
+    if (config.showWidget) syncWidget = createActivityWidget(ctx.ui, current.tasks, debug);
 
     // Pi exposes executable tools in the loadout, but not in event contexts.
     pi.registerTool({
@@ -66,6 +81,7 @@ export default function piAftBashActivity(pi: ExtensionAPI): void {
       },
     });
     if (!pi.getActiveTools().includes(LOADOUT_HELPER)) {
+      debug?.("loadout.unavailable reason=helper_inactive");
       reportError("Background tracking unavailable: the loadout helper is inactive.");
     }
 
@@ -81,25 +97,33 @@ export default function piAftBashActivity(pi: ExtensionAPI): void {
       if (leafBeforeNavigation === undefined) leafBeforeNavigation = leaf;
     };
     invalidateHistory = () => {
+      debug?.("recovery.invalidate reason=branch_changed");
       historyReady = false;
       discovery.abort();
     };
-    if (saved) current.enqueueRecovery(saved.tasks);
+    if (saved) current.enqueueRecovery(saved.tasks, "snapshot");
+    debug?.(`recovery.scan action=${historyReady ? "skip" : "start"} reason=${event.reason === "fork" ? "fresh_fork" : !saved ? "no_snapshot" : historyReady ? "snapshot_complete" : "incomplete_or_changed_branch"}`);
     if (!historyReady) {
       void discoverHistory(sessionManager, taskDisplay, discovery.signal).then((tasks) => {
         if (discovery.signal.aborted) return;
-        current.enqueueRecovery(tasks);
+        current.enqueueRecovery(tasks, "history");
         historyReady = true;
       }).catch(() => {
-        if (!discovery.signal.aborted) reportError("Could not read session history to restore background tasks.");
+        if (!discovery.signal.aborted) {
+          debug?.("recovery.scan action=failed");
+          reportError("Could not read session history to restore background tasks.");
+        }
       });
     }
     endRecovery = (reload) => {
+      if (!historyReady && !discovery.signal.aborted) debug?.("recovery.end historyReady=false reason=shutdown");
       discovery.abort();
       if (reload) {
         const { tasks, incomplete } = current.recoverySnapshot();
         const changedBeforeTreeEvent = leafBeforeNavigation !== undefined && leafBeforeNavigation !== sessionManager.getLeafId();
-        saveSnapshot(sessionManager, cwd, !historyReady || incomplete || changedBeforeTreeEvent, tasks);
+        const needsHistory = !historyReady || incomplete || changedBeforeTreeEvent;
+        saveSnapshot(sessionManager, cwd, needsHistory, tasks);
+        debug?.(`recovery.snapshot count=${tasks.length} needsHistory=${needsHistory}`);
       }
     };
   });
@@ -118,5 +142,9 @@ export default function piAftBashActivity(pi: ExtensionAPI): void {
     invalidateHistory = undefined;
     noteTreeSource = undefined;
     current?.stop();
+    const ending = journal;
+    journal = undefined;
+    ending?.record(`session.end reason=${event.reason}`);
+    return ending?.close();
   });
 }

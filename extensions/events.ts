@@ -11,7 +11,7 @@ export function createActivityEventPublisher(
     const next = trackedCount > 0;
     if (next === active) return;
     active = next;
-    debug?.(`emit ${ACTIVITY_EVENT} active=${active} candidates=${trackedCount}`);
     bus.emit(ACTIVITY_EVENT, { active });
+    debug?.(`activity.emit active=${next} tracked=${trackedCount}`);
   };
 }

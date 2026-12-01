@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { beforeEach, test, type TestContext } from "node:test";
@@ -32,7 +32,7 @@ function setEnv(t: TestContext, env: Record<string, string | undefined>) {
 beforeEach((t) => {
   assert.ok("after" in t);
   const agentDir = mkdtempSync(join(tmpdir(), "aft-bash-activity-test-"));
-  setEnv(t, { PI_CODING_AGENT_DIR: agentDir });
+  setEnv(t, { PI_CODING_AGENT_DIR: agentDir, TMPDIR: agentDir, TMP: agentDir, TEMP: agentDir });
   t.after(() => rmSync(agentDir, { recursive: true, force: true }));
 });
 
@@ -138,7 +138,7 @@ function startSession(t: TestContext, {
     HERDR_SOCKET_PATH: herdr ? herdrEnv.HERDR_SOCKET_PATH : undefined,
     MAGIC_CONTEXT_PI_SUBAGENT: worker ? "1" : undefined,
   });
-  const listeners = new Map<string, (event: unknown, ctx: unknown) => void>();
+  const listeners = new Map<string, (event: unknown, ctx: unknown) => void | Promise<void>>();
   const bus = createBus();
   const notices: { message: string; level: string }[] = [];
   const widgets = new Map<string, Component & { dispose?(): void }>();
@@ -176,7 +176,9 @@ function startSession(t: TestContext, {
     execute: async (_callId, params) => {
       const id = (params as { task_id: string }).task_id;
       statusCalls.push(id);
-      return { content: [], details: await statuses.get(id) };
+      const value = statuses.get(id);
+      if (value instanceof Error) throw value;
+      return { content: [], details: await value };
     },
   };
   let helper: ToolDefinition;
@@ -198,7 +200,7 @@ function startSession(t: TestContext, {
     activeTools.add(helper.name);
   };
   const pi = {
-    on: (event: string, handler: (event: unknown, ctx: unknown) => void) => listeners.set(event, handler),
+    on: (event: string, handler: (event: unknown, ctx: unknown) => void | Promise<void>) => listeners.set(event, handler),
     events: bus.events,
     getAllTools: () => [
       { name: "bash", sourceInfo: { path: bashPath } },
@@ -219,7 +221,7 @@ function startSession(t: TestContext, {
   const shutdown = (reason: "quit" | "reload" = "quit") => {
     if (stopped) return;
     stopped = true;
-    emit("session_shutdown", { reason });
+    return emit("session_shutdown", { reason });
   };
   t.after(() => shutdown());
   return {
@@ -431,7 +433,7 @@ test("showWidget false keeps balanced events and status checks without rendering
   assert.deepEqual(session.notices, []);
 });
 
-test("both flags false skips tracking until reload reads updated flags", async (t) => {
+test("disabling events and the widget skips tracking until reload reads updated flags", async (t) => {
   const clock = controlClock(t);
   writeConfig('{"emitEvents": false, "showWidget": false}');
   const session = startSession(t, { idle: true });
@@ -452,7 +454,7 @@ test("both flags false skips tracking until reload reads updated flags", async (
   assert.deepEqual(restarted.emitted, [{ channel: ACTIVITY, data: { active: true } }]);
 });
 
-test("invalid or unreadable config reports an error and uses both defaults", (t) => {
+test("invalid or unreadable config uses the default widget and events and leaves the journal off", async (t) => {
   const invalidConfigs = [
     ['{"emitEvents": false,', /invalid JSON/],
     ['null', /JSON object/],
@@ -460,6 +462,7 @@ test("invalid or unreadable config reports an error and uses both defaults", (t)
     ['{"emitEvents": false, "showWiget": false}', /unknown.*showWiget/],
     ['{"emitEvents": false, "showWidget": "false"}', /showWidget.*boolean/],
     ['{"emitEvents": 0, "showWidget": false}', /emitEvents.*boolean/],
+    ['{"debugLogging": true, "showWidget": 0}', /showWidget.*boolean/],
     // FreeBSD can return directory data instead of rejecting the read.
     [undefined, process.platform === "freebsd" ? /could not read|invalid JSON/ : /could not read/],
   ] as const;
@@ -480,7 +483,8 @@ test("invalid or unreadable config reports an error and uses both defaults", (t)
     session.bashResult({ task_id: first }, { command: "npm test" });
     assert.ok(session.lines().some((line) => line.includes("npm test")));
     assert.deepEqual(session.emitted, [{ channel: ACTIVITY, data: { active: true } }]);
-    session.shutdown();
+    await session.shutdown();
+    assert.equal(existsSync(journalRoot()), false);
   }
 });
 
@@ -1236,4 +1240,226 @@ test("reload after Pi switches the leaf need not wait for preceding session_tree
     release();
     await navigation;
   }
+});
+
+function journalRoot() { return join(tmpdir(), "pi-aft-bash-activity"); }
+function sessionLogs() {
+  const dir = join(journalRoot(), String(process.getuid?.() ?? "user"), "test-session");
+  return readdirSync(dir).filter((name) => name.endsWith(".log")).sort().map((name) => readFileSync(join(dir, name), "utf8"));
+}
+
+test("journal stays off by default, on invalid config, and outside the main interactive Pi", async (t) => {
+  for (const [config, options] of [
+    [undefined, {}], ['{"debugLogging":false}', {}], ['{"debugLogging":"true"}', {}],
+    ['{"debugLogging":true}', { worker: true }], ['{"debugLogging":true}', { mode: 'rpc' }],
+  ] as const) {
+    if (config) writeConfig(config);
+    const session = startSession(t, options);
+    session.bashResult({ task_id: first }, { command: 'private command' });
+    await session.shutdown();
+    assert.equal(existsSync(journalRoot()), false);
+    if (config?.includes('"true"')) assert.match(session.notices[0].message, /debugLogging.*boolean/);
+  }
+});
+
+test("a journal explains disabled tracking without activating it; separate opens share the ID directory only", async (t) => {
+  writeConfig('{"debugLogging":true,"emitEvents":false,"showWidget":false}');
+  for (const reason of ['startup', 'reload'] as const) {
+    const session = startSession(t, { idle: true, reason });
+    session.bashResult({ task_id: first });
+    await session.shutdown();
+    assert.deepEqual(session.statusCalls, []);
+    assert.deepEqual(session.emitted, []);
+    assert.deepEqual(session.notices, []);
+  }
+  const logs = sessionLogs();
+  assert.equal(logs.length, 2);
+  for (const reason of ['startup', 'reload']) {
+    const log = logs.find((text) => text.includes(`session.start reason=${reason}`));
+    assert.ok(log);
+    assert.match(log, /tracking.disabled/);
+    assert.match(log, /session.end reason=quit/);
+  }
+});
+
+test("cold journal attributes each failed recovery attempt and expiry without copying private AFT data", async (t) => {
+  const clock = controlClock(t);
+  writeConfig('{"debugLogging":true}');
+  const history = sessionHistory();
+  const ids = [first, second, 'bash-ac', 'bash-ad', 'bash-ae', 'bash-af'];
+  for (const id of ids) history.record(id, 'PRIVATE_SHELL_COMMAND');
+  const session = startSession(t, { idle: true, history, initialStatuses: new Map<string, unknown>([
+    [first, { ...completed, output: 'PRIVATE_SHELL_OUTPUT' }],
+    [second, { success: false, code: 'ENOENT', message: 'PRIVATE_ERROR_MESSAGE' }],
+    [ids[2], Object.assign(new TypeError('PRIVATE_EXCEPTION'), { code: 'ETIMEDOUT' })],
+    [ids[3], { status: 'running' }], [ids[4], { success: true }], [ids[5], { success: true, status: 'PRIVATE_STATUS' }],
+  ]) });
+  await waitUntil(() => session.statusCalls.length === ids.length);
+  for (let i = 0; i < 6 && !session.notices.length; i++) await clock.advance(12_000);
+  await waitUntil(() => session.notices.some(({ message }) => /Could not restore/.test(message)));
+  await session.shutdown();
+  assert.deepEqual(session.emitted, []);
+  assert.deepEqual(session.lines(), []);
+  const [log] = sessionLogs();
+  assert.match(log, /recovery.source source=history count=6/);
+  for (const [i, id] of ids.entries()) {
+    const lines = log.split('\n').filter((line) => line.includes(`id=${id} `));
+    const requests = lines.filter((line) => line.includes('status.request'));
+    assert.equal(requests.length, session.statusCalls.filter((value) => value === id).length);
+    assert.ok(requests.length > (i ? 1 : 0));
+    assert.ok(requests.every((line) => line.includes('phase=recovery')));
+    assert.equal(lines.filter((line) => line.includes('status.result')).length, requests.length);
+    const outcome = ['terminal', 'tool_error', 'exception', 'missing_success', 'missing_status', 'unknown_status'][i];
+    assert.ok(lines.some((line) => line.includes(`outcome=${outcome}`)), `missing ${outcome}`);
+    assert.equal(lines.filter((line) => line.includes('status.expired')).length, i ? 1 : 0);
+  }
+  assert.match(log, /outcome=tool_error .*code=ENOENT/);
+  assert.match(log, /outcome=exception .*error=TypeError code=ETIMEDOUT/);
+  assert.doesNotMatch(log, /PRIVATE_/);
+});
+
+test("stable tracked polls and widget redraws are quiet; slow requests and coalesced counts stay diagnosable", async (t) => {
+  const clock = controlClock(t);
+  writeConfig('{"debugLogging":true}');
+  const session = startSession(t, { idle: true });
+  session.bashResult({ task_id: first }, { command: 'PRIVATE_COMMAND', description: 'PRIVATE_DESCRIPTION' });
+  session.statuses.set(first, running);
+  await clock.advance(16_000);
+  const rows = session.lines();
+  assert.ok(rows.some((line) => line.includes('PRIVATE_DESCRIPTION')));
+  for (let i = 0; i < 10; i++) session.lines();
+  let finish!: (value: unknown) => void;
+  session.statuses.set(first, new Promise((resolve) => { finish = resolve; }));
+  await clock.advance(12_000);
+  finish(completed);
+  await nextTurn();
+  await session.shutdown();
+  assert.equal(session.statusCalls.length, 5);
+  assert.deepEqual(session.emitted.map(({ data }) => data), [{ active: true }, { active: false }]);
+  assert.deepEqual(session.notices, []);
+  const [log] = sessionLogs();
+  assert.match(log, /handoff.accept/);
+  assert.match(log, /loadout.*statusCallable=true/);
+  assert.equal((log.match(/status=running\b/g) ?? []).length, 1);
+  assert.match(log, /status.result[^\n]*status=completed[^\n]*unchanged=3/);
+  assert.equal((log.match(/status.waiting/g) ?? []).length, 1);
+  assert.equal((log.match(/activity.emit/g) ?? []).length, 2);
+  assert.match(log, /widget.rows[^\n]*count=1/);
+  assert.match(log, /widget.rows[^\n]*count=0/);
+  assert.doesNotMatch(log, /PRIVATE_/);
+});
+
+test('a recovery reply after expiry is recorded as ignored, never applied to activity', async (t) => {
+  const clock = controlClock(t);
+  writeConfig('{"debugLogging":true}');
+  const history = sessionHistory(); history.record(first, 'private command');
+  const session = startSession(t, { history, idle: true, initialStatuses: new Map([[first, { success: false }]]) });
+  await waitUntil(() => session.statusCalls.length === 1); await nextTurn();
+  let finish!: (value: unknown) => void;
+  session.statuses.set(first, new Promise((resolve) => { finish = resolve; }));
+  await clock.advance(12_000);
+  assert.equal(session.statusCalls.length, 2);
+  await clock.advance(52_000);
+  assert.ok(session.notices.some(({ message }) => message.includes('Could not restore 1')));
+  finish(completed); await nextTurn(); await session.shutdown();
+  assert.deepEqual(session.emitted, []);
+  const [log] = sessionLogs();
+  assert.match(log, /status.expired[^\n]*\n[\s\S]*status.result[^\n]*phase=recovery outcome=terminal status=completed[^\n]*ignored=not_tracked/);
+});
+
+test('an unavailable journal warns once without interrupting tracking, widget removal or events', async (t) => {
+  const clock = controlClock(t);
+  writeConfig('{"debugLogging":true}');
+  writeFileSync(journalRoot(), 'not a journal directory');
+  const session = startSession(t, { idle: true });
+  session.bashResult({ task_id: first }, { command: 'test command' });
+  assert.match(session.lines().join('\n'), /test command/);
+  await waitUntil(() => session.notices.length > 0);
+  session.statuses.set(first, completed); await clock.advance(4_000); await session.shutdown();
+  assert.equal(session.notices.length, 1);
+  assert.equal(session.notices[0].level, 'warning');
+  assert.deepEqual(session.statusCalls, [first]);
+  assert.deepEqual(session.lines(), []);
+  assert.deepEqual(session.emitted.map(({ data }) => data), [{ active: true }, { active: false }]);
+});
+
+test("tool availability diagnostics distinguish mismatched AFT sources and changes to the active helper", async (t) => {
+  const clock = controlClock(t);
+  writeConfig('{"debugLogging":true}');
+  const different = "/PRIVATE_SOURCE_PATH/index.js";
+  for (const options of [{ bashPath: different }, { statusPath: different }]) {
+    await startSession(t, options).shutdown();
+  }
+  const session = startSession(t, { idle: true });
+  session.bashResult({ task_id: first });
+  session.selectTools(false, true);
+  await clock.advance(4_000);
+  session.selectTools(true, true);
+  session.statuses.set(first, completed);
+  await clock.advance(12_000);
+  await session.shutdown();
+  assert.deepEqual(session.statusCalls, [first]);
+  const logs = sessionLogs();
+  assert.ok(logs.some((log) => /bashFromAFT=false .*fromSameAFT=false/.test(log)));
+  assert.ok(logs.some((log) => /bashFromAFT=true .*fromSameAFT=false/.test(log)));
+  assert.ok(logs.some((log) => /loadout.helper active=true[\s\S]*loadout.helper active=false[\s\S]*loadout.helper active=true/.test(log)));
+  assert.ok(logs.every((log) => !log.includes(different)));
+});
+
+test("a failed history read is not reported as cancelled at shutdown", async (t) => {
+  writeConfig('{"debugLogging":true}');
+  const history = sessionHistory();
+  t.mock.method(history, "getLeafEntry", () => { throw new Error("PRIVATE_FAILURE"); });
+  const session = startSession(t, { history, idle: true });
+  await waitUntil(() => session.notices.some(({ message }) => message.includes("Could not read session history")));
+  await session.shutdown();
+  const [log] = sessionLogs();
+  assert.match(log, /recovery.scan action=failed/);
+  assert.doesNotMatch(log, /recovery.scan action=cancel|PRIVATE_FAILURE/);
+});
+
+test("a slow but unchanged live reply ends the wait and still counts toward the next transition", async (t) => {
+  const clock = controlClock(t);
+  writeConfig('{"debugLogging":true}');
+  const session = startSession(t, { idle: true });
+  session.bashResult({ task_id: first }); session.statuses.set(first, running);
+  await clock.advance(4_000);
+  let finish!: (value: unknown) => void;
+  session.statuses.set(first, new Promise((resolve) => { finish = resolve; }));
+  await clock.advance(12_000);
+  finish(running); await nextTurn();
+  session.statuses.set(first, completed); await clock.advance(4_000);
+  await session.shutdown();
+  assert.deepEqual(session.statusCalls, [first, first, first]);
+  const [log] = sessionLogs();
+  assert.equal((log.match(/status=running\b/g) ?? []).length, 1);
+  assert.match(log, /status.waiting[^\n]*id=bash-0123456789abcdef[\s\S]*status.returned[^\n]*id=bash-0123456789abcdef/);
+  assert.match(log, /status=completed[^\n]*unchanged=1/);
+});
+
+test("recording issues exactly the same recovery calls for the same AFT replies and clock", async (t) => {
+  const clock = controlClock(t);
+  const ids = Array.from({ length: 15 }, (_, i) => `bash-${(i + 1).toString(16)}`);
+  const missing = Object.assign(new Error("not in fixture"), { name: "BridgeError", code: "task_not_found" });
+  const traces: unknown[][] = [];
+  for (const debugLogging of [false, true]) {
+    writeConfig(JSON.stringify({ debugLogging }));
+    const history = sessionHistory();
+    for (const id of ids) history.record(id, "test command");
+    const initialStatuses = new Map(ids.map((id, i) => [id, i < 8 ? completed : missing]));
+    const session = startSession(t, { history, idle: true, initialStatuses });
+    await waitUntil(() => session.statusCalls.length === 15);
+    for (let retry = 1; retry <= 4; retry++) {
+      await clock.advance(12_000);
+      await waitUntil(() => session.statusCalls.length === 15 + retry * 7);
+    }
+    await clock.advance(12_000);
+    assert.ok(session.notices.some(({ message }) => message.includes("Could not restore 7")));
+    assert.deepEqual(session.emitted, []);
+    await session.shutdown();
+    traces.push(session.statusCalls);
+    assert.equal(existsSync(journalRoot()), debugLogging);
+  }
+  assert.equal(traces[0].length, 43);
+  assert.deepEqual(traces[1], traces[0]);
 });

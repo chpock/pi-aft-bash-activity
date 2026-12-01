@@ -43,8 +43,4 @@ At session shutdown the extension cancels scheduled checks and history discovery
 
 ## Debug trace
 
-Set `DEBUG = true` in [`extensions/index.ts`](../extensions/index.ts) in your checkout. Run `/reload` or start a new interactive session. Routine decisions appear inline as `Warning: [pi-aft-bash-activity] <UTC time> debug: ...`. The warning level keeps adjacent lines separate in Pi. These messages do not indicate failure.
-
-The trace shows how the tracker handles Bash results, status checks, retries and activity events. It logs tool availability at the first check and when availability changes. It reports when polling pauses or resumes, rather than printing every skipped timer tick. It omits shell commands, shell output and raw error messages. These lines are display-only: Pi does not save them in the session file, send them to the model, or restore them after `/reload`.
-
-Set `DEBUG = false` and reload to stop the trace. [Tracking errors](tracking.md#when-does-a-row-disappear) remain visible with debugging off.
+Enable `debugLogging` in the normal extension configuration; no source edit is needed. See [Debug journal](diagnostics.md) for the session ID lookup, events, privacy policy and limits. The [journal writer](../extensions/debug-journal.ts) batches selected metadata from the existing tracker, widget and event publisher. Do not pass commands, descriptions, entire replies or exception text to it. [Tracking errors](tracking.md#when-does-a-row-disappear) remain visible with debugging off.

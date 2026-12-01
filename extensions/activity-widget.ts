@@ -77,7 +77,7 @@ function prepareTree(tasks: readonly VisibleTask[], width: number, theme: Theme,
   return { width, lines, nextElapsedChange };
 }
 
-export function createActivityWidget(ui: ExtensionContext["ui"], tasks: ReadonlyMap<string, ActivityTask>): () => void {
+export function createActivityWidget(ui: ExtensionContext["ui"], tasks: ReadonlyMap<string, ActivityTask>, debug?: (line: string) => void): () => void {
   let refresh: (() => void) | undefined;
   let detached = false;
   let visible: VisibleTask[] = [];
@@ -89,6 +89,7 @@ export function createActivityWidget(ui: ExtensionContext["ui"], tasks: Readonly
     }
     if (next.length === visible.length && next.every(({ display, unknownSince }, i) =>
       display === visible[i].display && unknownSince === visible[i].unknownSince)) return;
+    if (visible.length !== next.length) debug?.(`widget.rows count=${next.length} tracked=${tasks.size}`);
     visible = next;
     if (!visible.length) {
       if (refresh) {
@@ -105,11 +106,13 @@ export function createActivityWidget(ui: ExtensionContext["ui"], tasks: Readonly
         const requestRefresh = () => {
           if (tui.mode === "fullscreen") tui.requestRender();
         };
+        debug?.(`widget.attach mode=${tui.mode}`);
         let animation: { start: number; timer: ReturnType<typeof setInterval> } | undefined;
         const stopAnimation = () => {
           if (!animation) return;
           clearInterval(animation.timer);
           animation = undefined;
+          debug?.("widget.animation state=stopped");
         };
         const updateTasks = () => {
           invalidate();
@@ -124,7 +127,10 @@ export function createActivityWidget(ui: ExtensionContext["ui"], tasks: Readonly
               return [];
             }
             const now = performance.now();
-            animation ??= { start: now, timer: setInterval(requestRefresh, FRAME_MS).unref() };
+            if (!animation) {
+              animation = { start: now, timer: setInterval(requestRefresh, FRAME_MS).unref() };
+              debug?.("widget.animation state=started mode=fullscreen");
+            }
             if (!tree || tree.width !== width || now >= tree.nextElapsedChange) {
               tree = prepareTree(visible, width, theme, now);
               rendered = undefined;
@@ -138,6 +144,7 @@ export function createActivityWidget(ui: ExtensionContext["ui"], tasks: Readonly
           },
           invalidate,
           dispose() {
+            debug?.("widget.detach");
             stopAnimation();
             // Pi can clear widgets for reload before this runtime receives session_shutdown.
             if (refresh === updateTasks) {

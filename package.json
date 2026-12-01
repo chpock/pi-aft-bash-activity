@@ -13,6 +13,7 @@
     "CHANGELOG.md",
     "extensions/index.ts",
     "extensions/config.ts",
+    "extensions/debug-journal.ts",
     "extensions/activity-tracker.ts",
     "extensions/events.ts",
     "extensions/activity-widget.ts",

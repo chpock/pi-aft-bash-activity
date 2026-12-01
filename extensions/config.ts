@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
-const DEFAULT_CONFIG = { emitEvents: true, showWidget: true };
+const DEFAULT_CONFIG = { emitEvents: true, showWidget: true, debugLogging: false };
 type ActivityConfig = Readonly<typeof DEFAULT_CONFIG>;
 
 export function loadConfig(reportError: (line: string) => void): ActivityConfig {
@@ -32,7 +32,7 @@ export function loadConfig(reportError: (line: string) => void): ActivityConfig 
 
   const config = { ...DEFAULT_CONFIG };
   for (const [key, value] of Object.entries(values)) {
-    if (key !== "emitEvents" && key !== "showWidget") return invalid(`unknown option ${JSON.stringify(key)}`);
+    if (key !== "emitEvents" && key !== "showWidget" && key !== "debugLogging") return invalid(`unknown option ${JSON.stringify(key)}`);
     if (typeof value !== "boolean") return invalid(`${key} must be a boolean`);
     config[key] = value;
   }

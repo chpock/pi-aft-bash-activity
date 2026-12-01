@@ -43,11 +43,12 @@ To customize the extension, copy these defaults into [`~/.pi/agent/extensions/pi
 ```json
 {
   "emitEvents": true,
-  "showWidget": true
+  "showWidget": true,
+  "debugLogging": false
 }
 ```
 
-Set `emitEvents` to `false` to stop publishing activity events, or `showWidget` to `false` to hide the widget. Run `/reload` after editing the file.
+Set `emitEvents` to `false` to stop publishing activity events, or `showWidget` to `false` to hide the widget. Set `debugLogging` to `true` to [record a local, rotating journal by session ID](docs/diagnostics.md). Run `/reload` or restart Pi after editing the file.
 
 ## Guides
 

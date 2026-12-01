@@ -14,13 +14,14 @@ To override the defaults, create `~/.pi/agent/extensions/pi-aft-bash-activity/co
 ```json
 {
   "emitEvents": true,
-  "showWidget": true
+  "showWidget": true,
+  "debugLogging": false
 }
 ```
 
-Each omitted option defaults to `true`. With both options set to `false`, the extension neither tracks tasks nor calls `bash_status`. Start a new session or run `/reload` to apply changes.
+Omitted options use the values above. With both `emitEvents` and `showWidget` set to `false`, the extension neither tracks tasks nor calls `bash_status`, even if debug logging is on. Start a new session or run `/reload` to apply changes.
 
-The file must contain a JSON object. An unreadable file, invalid JSON, an unknown key, or a non-boolean value makes the whole file invalid. Pi reports the path and reason and uses both defaults, even if one option was valid.
+The file must contain a JSON object. An unreadable file, invalid JSON, an unknown key, or a non-boolean value makes the whole file invalid. Pi reports the path and reason and uses all defaults, including leaving logging off, even if another option was valid.
 
 ## What do the spinner, time and `?` mean?
 
@@ -36,7 +37,7 @@ A terminal status removes the task. `fate_unknown` is a terminal status too: AFT
 
 A failed check, a missing task record, or an unrecognized status schedules a retry after 12 seconds, plus timer and request delays. The one-minute limit starts **when the first inconclusive reply returns**, not when the task starts. A live status clears the uncertainty. Otherwise, the next expiry check after that minute drops the task and reports an error. Dropping it does not prove the process exited.
 
-Tracking errors appear inline as `Error: [pi-aft-bash-activity]` with a UTC timestamp, even with debugging off. They cover unavailable tools, unexpected Bash handoffs, failed or unrecognized status replies, unexpected polling failures, `fate_unknown`, and unresolved tasks that expire. Repeated identical status errors for a tracked task appear only once until the error changes or a check confirms the task is live. Reporting an error does not cancel the retry. Pi and AFT report ordinary command failures. The extension does not repeat them. See the [debug trace](development.md#debug-trace) to follow a particular task.
+Tracking errors appear inline as `Error: [pi-aft-bash-activity]` with a UTC timestamp, even with debugging off. They cover unavailable tools, unexpected Bash handoffs, failed or unrecognized status replies, unexpected polling failures, `fate_unknown`, and unresolved tasks that expire. Repeated identical status errors for a tracked task appear only once until the error changes or a check confirms the task is live. Reporting an error does not cancel the retry. Pi and AFT report ordinary command failures. The extension does not repeat them. To find out which IDs expired and what AFT returned, [enable the debug journal](diagnostics.md) before reopening the session.
 
 ## Which tasks return after `/reload`?
 
@@ -52,4 +53,4 @@ The history search can miss older tasks, tasks on another branch, or results tha
 
 Commands and descriptions can contain sensitive text. Anyone who can see or capture the pane can read it. Pi can also copy fullscreen content into terminal scrollback when you suspend Pi, open an external editor, or encounter an uncaught error. Hiding the widget with `showWidget: false` leaves activity events available.
 
-The widget adds no copy of commands or descriptions to Pi's session file, notifications, or activity events. Pi's own record of the original Bash call is separate. The extension does not write a task list to disk.
+The widget adds no copy of commands or descriptions to Pi's session file, notifications, or activity events. Pi's own record of the original Bash call is separate. The extension does not persist a task list for recovery. The optional debug journal records task IDs and decisions, not commands or descriptions.

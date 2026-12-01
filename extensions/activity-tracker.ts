@@ -1,4 +1,4 @@
-import type { ExtensionAPI, SessionStartEvent, ToolLoadout, ToolResultEvent } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ToolLoadout, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 
 export const LOADOUT_HELPER = "pi_aft_bash_activity_internal";
 const NAME = "pi-aft-bash-activity";
@@ -17,11 +17,13 @@ export type RecoveryTask = { readonly id: string; readonly display?: TaskDisplay
 export function isBashTaskId(value: unknown): value is string {
   return typeof value === "string" && /^bash-[0-9a-f]+$/.test(value);
 }
-type Candidate = { display?: TaskDisplay; unknownSince?: number; nextCheckAt: number; lastStatusError?: string };
+type Candidate = {
+  display?: TaskDisplay; unknownSince?: number; nextCheckAt: number; lastStatusError?: string;
+  loggedLive?: string; unchanged?: number; lastIssue?: string;
+};
 
 type TrackerOptions = {
   pi: Pick<ExtensionAPI, "getAllTools" | "getActiveTools">;
-  reason: SessionStartEvent["reason"];
   isIdle: () => boolean;
   reportError: (line: string) => void;
   debug?: (line: string) => void;
@@ -44,7 +46,15 @@ function errorLabel(error: unknown): string {
   return `error=${diagnosticToken(details?.name)} code=${diagnosticToken(details?.code)}`;
 }
 
-export function createActivityTracker({ pi, reason, isIdle, reportError, debug, prepareDisplay, onChange }: TrackerOptions) {
+// Journal fields never include error messages, stacks, unknown statuses, or the tool's output.
+const ERROR_NAMES = new Set(["Error", "TypeError", "RangeError", "AbortError", "BridgeError", "SubcCallError", "SubcFrameReadTimeoutError", "BridgeTransportUnknownOutcomeError"]);
+function journalToken(value: unknown, allowed: Set<string>): string {
+  return value == null || value === "" ? "none" : typeof value === "string" && allowed.has(value) ? value : "other";
+}
+const ERROR_CODES = new Set(["ABORT_ERR", "ENOENT", "EACCES", "EPERM", "ETIMEDOUT", "ECONNREFUSED", "ECONNRESET", "EPIPE", "EIO", "ENOSPC", "EINVAL",
+  "not_found", "task_not_found", "invalid_request", "permission_denied", "permission_required", "cancelled", "timeout", "transport_unavailable"]);
+
+export function createActivityTracker({ pi, isIdle, reportError, debug, prepareDisplay, onChange }: TrackerOptions) {
   let statusTool: ToolLoadout["callable"][number] | undefined;
   let bashFromAft = false;
   const candidates = new Map<string, Candidate>();
@@ -58,9 +68,12 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
   let missedHandoff = false;
   let pollPauseLogged = false;
   let lastLoadoutLog: string | undefined;
+  let lastHelperActive: boolean | undefined;
   let lastLoadoutError: string | undefined;
+  let foregroundResults = 0, inlineResults = 0;
 
-  debug?.(`session started: reason=${reason} poll=${POLL_MS}ms retry=${RETRY_MS}ms unknownLimit=${UNKNOWN_LIMIT_MS}ms`);
+  let checking: { id: string; phase: string; at: number; slow: boolean } | undefined;
+  debug?.(`tracking.start pollMs=${POLL_MS} retryMs=${RETRY_MS} uncertaintyLimitMs=${UNKNOWN_LIMIT_MS}`);
 
   function notePollPause(reason: string): void {
     if (!debug || pollPauseLogged) return;
@@ -69,7 +82,13 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
   }
 
   function callableStatus() {
-    return statusTool && pi.getActiveTools().includes(LOADOUT_HELPER) ? statusTool : undefined;
+    if (!statusTool) return undefined;
+    const active = pi.getActiveTools().includes(LOADOUT_HELPER);
+    if (debug && active !== lastHelperActive) {
+      lastHelperActive = active;
+      debug(`loadout.helper active=${active}`);
+    }
+    return active ? statusTool : undefined;
   }
 
   function reconcileTimer(): void {
@@ -98,7 +117,7 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
     for (const [id, candidate] of candidates) {
       if (candidate.unknownSince !== undefined && now - candidate.unknownSince >= UNKNOWN_LIMIT_MS) {
         candidates.delete(id);
-        debug?.(`${id} dropped: status unresolved for ${Math.round(now - candidate.unknownSince)}ms; exit not confirmed`);
+        debug?.(`status.expired id=${id} phase=tracked uncertainMs=${Math.round(now - candidate.unknownSince)} ${candidate.lastIssue}`);
         expired++;
       }
     }
@@ -107,6 +126,7 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
       for (const [id, candidate] of pending) {
         if (candidate.unknownSince !== undefined && now - candidate.unknownSince >= UNKNOWN_LIMIT_MS) {
           pending.delete(id);
+          debug?.(`status.expired id=${id} phase=recovery uncertainMs=${Math.round(now - candidate.unknownSince)} ${candidate.lastIssue}`);
           unrestored++;
         }
       }
@@ -143,12 +163,19 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
   function runChecks(restoreOnly = false): void {
     reconcileTimer();
     void checkCandidates(restoreOnly).catch((error) => {
-      if (!stopped) reportError(`Unexpected polling failure (${errorLabel(error)}).`);
+      if (!stopped) {
+        debug?.(`poll.failure error=${journalToken(fields(error)?.name, ERROR_NAMES)} code=${journalToken(fields(error)?.code, ERROR_CODES)}`);
+        reportError(`Unexpected polling failure (${errorLabel(error)}).`);
+      }
     });
   }
 
   async function checkCandidates(restoreOnly: boolean): Promise<void> {
     if (stopped) return;
+    if (checking && !checking.slow && performance.now() - checking.at >= POLL_MS) {
+      checking.slow = true;
+      debug?.(`status.waiting id=${checking.id} phase=${checking.phase} elapsedMs=${Math.round(performance.now() - checking.at)}`);
+    }
     if (!isIdle() && (restoreOnly || !candidates.size)) {
       if (pending.size) notePollPause("Pi is not idle; recovery is paused");
       return;
@@ -184,18 +211,20 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
         if (queue.get(id) !== candidate) continue;
         if (restoring && !isIdle()) continue;
         const startedAt = performance.now();
-        if (startedAt < candidate.nextCheckAt) {
-          debug?.(`${id} poll deferred: next check due in ${Math.ceil(candidate.nextCheckAt - startedAt)}ms`);
-          continue;
-        }
+        if (startedAt < candidate.nextCheckAt) continue;
 
+        const phase = restoring ? "recovery" : "tracked";
+        let issue: string | undefined;
         let status: unknown;
         let statusError: string | undefined;
         try {
           const tool = callableStatus();
           if (tool) {
             polling = restoring ? "recovery" : "tracked";
-            debug?.(`${id} requesting bash_status`);
+            if (debug) {
+              checking = { id, phase, at: startedAt, slow: false };
+              if (restoring || candidate.loggedLive === undefined) debug(`status.request id=${id} phase=${phase}`);
+            }
             // AFT clamps the offset to EOF and skips PTY screen replay in paging mode.
             const reply = await tool.execute(`${NAME}-${id}`, {
               task_id: id,
@@ -204,37 +233,50 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
             });
             const details = fields(reply?.details);
             if (reply?.isError || details?.success === false) {
+              if (debug) issue = `outcome=tool_error code=${journalToken(details?.code, ERROR_CODES)}`;
               statusError = `bash_status returned an error (code=${diagnosticToken(details?.code)})`;
             } else if (details?.success !== true) {
+              issue = "outcome=missing_success";
               statusError = "bash_status returned no structured success flag";
             } else {
               status = details.status;
             }
-            debug?.(`${id} bash_status returned in ${Math.round(performance.now() - startedAt)}ms: status=${diagnosticToken(status)}`);
           } else {
             if (restoring) continue;
+            issue = `outcome=unavailable reason=${statusTool ? "helper_inactive" : "no_status_tool"}`;
             statusError = statusTool ? "loadout helper is inactive" : "no callable AFT bash_status";
           }
         } catch (error) {
+          if (debug) issue = `outcome=exception error=${journalToken(fields(error)?.name, ERROR_NAMES)} code=${journalToken(fields(error)?.code, ERROR_CODES)}`;
           statusError = `bash_status failed (${errorLabel(error)})`;
         }
-        if (stopped) {
-          debug?.(`${id} status ignored: session changed during the check`);
-          return;
+        const slow = checking?.slow;
+        checking = undefined;
+        if (stopped) return;
+        const ignored = queue.get(id) !== candidate;
+        const live = LIVE.has(status), terminal = TERMINAL.has(status);
+        if (debug) {
+          if (!ignored && live && !restoring && candidate.loggedLive === status) {
+            candidate.unchanged = (candidate.unchanged ?? 0) + 1;
+            if (slow) debug(`status.returned id=${id} phase=${phase} elapsedMs=${Math.round(performance.now() - startedAt)}`);
+          } else {
+            const result = live || terminal ? `outcome=${live ? "live" : "terminal"} status=${status}`
+              : issue ?? `outcome=${status == null ? "missing_status" : "unknown_status"}`;
+            debug(`status.result id=${id} phase=${phase} ${result} elapsedMs=${Math.round(performance.now() - startedAt)} ` +
+              `unchanged=${candidate.unchanged ?? 0}${ignored ? " ignored=not_tracked" : ""}`);
+            candidate.unchanged = 0;
+            candidate.loggedLive = live ? status as string : undefined;
+            candidate.lastIssue = live || terminal ? undefined : result;
+          }
         }
-        if (queue.get(id) !== candidate) {
-          debug?.(`${id} status ignored: task is no longer tracked`);
-          continue;
-        }
-
-        if (TERMINAL.has(status)) {
+        if (ignored) continue;
+        if (terminal) {
           queue.delete(id);
           if (status === "fate_unknown") {
             reportError(`${id}: AFT reported fate_unknown; stopped tracking, but the task may still be running.`);
           }
-          debug?.(`${id} removed: AFT reported terminal status ${diagnosticToken(status)}`);
-        } else if (LIVE.has(status)) {
-          debug?.(`${id} kept: AFT reported ${diagnosticToken(status)}${candidate.unknownSince === undefined ? "" : "; uncertainty cleared"}`);
+        } else if (live) {
+          if (restoring || candidate.unknownSince !== undefined) debug?.(`status.confirmed id=${id} phase=${phase} previouslyUncertain=${candidate.unknownSince !== undefined}`);
           candidate.unknownSince = undefined;
           candidate.lastStatusError = undefined;
           candidate.nextCheckAt = startedAt + POLL_MS;
@@ -251,14 +293,11 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
             candidate.lastStatusError = problem;
             if (!restoring) reportError(`${id}: ${problem}. Keeping the task under observation; will retry.`);
           }
-          debug?.(
-            `${id} kept: uncertain for ${Math.round(checkedAt - candidate.unknownSince)}ms; ` +
-            `retry in ${RETRY_MS}ms, drop after ${UNKNOWN_LIMIT_MS}ms of uncertainty`,
-          );
+          debug?.(`status.retry id=${id} phase=${phase} delayMs=${RETRY_MS} uncertainMs=${Math.round(checkedAt - candidate.unknownSince)}`);
           expireUnknown();
           if (!queue.has(id)) continue;
         }
-        if (!restoring || LIVE.has(status)) syncTasks();
+        if (!restoring || live) syncTasks();
         else reconcileTimer();
       }
     } finally {
@@ -284,7 +323,7 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
       if (loadoutError) reportError(`Background tracking unavailable: ${loadoutError}.`);
     }
     if (debug) {
-      const line = `loadout: bashRegistered=${!!bashSource} statusRegistered=${!!statusSource} ` +
+      const line = `loadout.resolve bashRegistered=${!!bashSource} bashFromAFT=${bashFromAft} statusRegistered=${!!statusSource} ` +
         `fromSameAFT=${!!fromAft} statusCallable=${!!statusTool}`;
       if (line !== lastLoadoutLog) {
         lastLoadoutLog = line;
@@ -297,36 +336,39 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
   function observeResult(event: ToolResultEvent): void {
     if (stopped || event.toolName !== "bash" || !bashFromAft) return;
     if (event.isError) {
-      debug?.("bash result ignored: tool reported an error");
+      debug?.("handoff.skip reason=tool_error");
       return;
     }
     const details = fields(event.details);
     if (!details) {
+      debug?.("handoff.skip reason=missing_details");
       reportError("Unexpected AFT bash result: no structured details; not tracking it.");
       return;
     }
     const id = details.task_id;
     const validId = isBashTaskId(id);
     if (details.exit_code != null || details.duration_ms != null) {
-      debug?.(`${validId ? id + " " : ""}bash result ignored: has final-result fields`);
+      if (debug && ++foregroundResults === 1) debug("handoff.skip reason=foreground_result");
       return;
     }
     // AFT's successful inline rewrites can have neither exit fields nor a task ID.
     if (id == null) {
-      debug?.("bash result ignored: no background task ID");
+      if (debug && ++inlineResults === 1) debug("handoff.skip reason=no_task_id");
       return;
     }
     if (!validId) {
+      debug?.("handoff.skip reason=invalid_task_id");
       reportError("Unexpected AFT bash result: invalid background task ID; not tracking it.");
       return;
     }
     if (candidates.has(id)) {
-      debug?.(`${id} handoff ignored: task already tracked`);
+      debug?.(`handoff.skip id=${id} reason=already_tracked`);
       return;
     }
 
     if (!callableStatus()) {
       missedHandoff = true;
+      debug?.(`handoff.skip id=${id} reason=${statusTool ? "helper_inactive" : "no_status_tool"}`);
       const reason = statusTool ? "loadout helper is inactive" : "no callable AFT bash_status";
       reportError(`${id}: cannot track background handoff: ${reason}.`);
       return;
@@ -335,12 +377,13 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
     const display = prepareDisplay?.(fields(event.input), performance.now());
     pending.delete(id);
     candidates.set(id, { nextCheckAt: 0, display });
-    debug?.(`${id} tracking background handoff; candidates=${candidates.size}`);
+    debug?.(`handoff.accept id=${id} tracked=${candidates.size} hasDisplay=${!!display}`);
     syncTasks();
   }
 
-  function enqueueRecovery(tasks: readonly RecoveryTask[]): void {
+  function enqueueRecovery(tasks: readonly RecoveryTask[], source: "history" | "snapshot"): void {
     if (stopped) return;
+    debug?.(`recovery.source source=${source} count=${tasks.length}`);
     let visibleDisplayChanged = false;
     for (const { id, display } of tasks) {
       const live = candidates.get(id);
@@ -349,7 +392,10 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
         existing.display = display;
         if (live) visibleDisplayChanged = true;
       }
-      if (!existing && !recoveryIds.has(id)) pending.set(id, { display, nextCheckAt: 0 });
+      if (!existing && !recoveryIds.has(id)) {
+        pending.set(id, { display, nextCheckAt: 0 });
+        debug?.(`recovery.candidate id=${id} source=${source} hasDisplay=${!!display}`);
+      }
       recoveryIds.add(id);
     }
     if (visibleDisplayChanged) syncTasks();
@@ -367,6 +413,11 @@ export function createActivityTracker({ pi, reason, isIdle, reportError, debug, 
   function stop(): void {
     // A status request can still settle after Pi invalidates this runtime's UI context.
     stopped = true;
+    if (debug) {
+      for (const [id, task] of candidates) if (task.unchanged) debug(`status.summary id=${id} phase=tracked unchanged=${task.unchanged}`);
+      debug(`tracking.stop tracked=${candidates.size} pending=${pending.size} inFlight=${checking?.id ?? "none"} foregroundResults=${foregroundResults} inlineResults=${inlineResults}`);
+    }
+    checking = undefined;
     debug = undefined;
     statusTool = undefined;
     if (recoveryTurn !== undefined) clearImmediate(recoveryTurn);
