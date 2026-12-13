@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Run nightly Linux checks against the latest Pi and AFT releases; enable GitHub Actions failure notifications to receive alerts.
+
 ## [0.1.2]
 
 ### Added

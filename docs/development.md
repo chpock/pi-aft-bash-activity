@@ -21,6 +21,21 @@ npm pack --dry-run
 
 The tests cover configuration, background handoffs, reload recovery, the widget, the activity event contract, Herdr bridge forwarding, and diagnostics. They use a small Pi API fixture and temporary configuration directories. They do not load your Pi settings or require AFT, Herdr, or a model. The pack preview lists the files npm would distribute, including the guides and the optional bridge.
 
+## Nightly Pi and AFT compatibility
+
+The **Nightly Pi and AFT compatibility** workflow runs daily at 03:23 UTC on Ubuntu and can also be started manually from the Actions tab.
+It installs the latest npm releases of Pi and `@cortexkit/aft-pi` together without updating the repository lockfile used by normal CI.
+It uses the companion libraries declared by that Pi release instead of selecting their latest versions independently.
+This run checks the latest pair, not combinations of a newer AFT with older Pi releases.
+It runs the type check and full test suite, then loads this extension and real AFT in Pi.
+The compatibility test checks that the extension starts tracking a background command, recognizes it as running, and stops tracking after a confirmed exit.
+The compatibility check needs no model or credentials. The run log lists the installed Pi and AFT versions.
+
+On the GitHub notification settings page, enable Actions notifications for failed workflows.
+GitHub sends scheduled-run notifications to the workflow creator, the last person to edit its schedule, or the person who re-enabled it.
+GitHub disables scheduled workflows in public repositories after 60 days without repository activity; re-enable the schedule from the Actions tab if that happens.
+Scheduled runs use the default branch. Neither trigger publishes packages or releases.
+
 ## Versioning
 
 The repository keeps the package version in `package.json` at `0.0.0`. Loading from a checkout leaves that version unchanged, even when the checkout is at a release tag.
@@ -37,7 +52,17 @@ Pi's `tool_result` handler passes successful AFT `bash` results to the [tracker]
 
 Pi 1.6.1 does not expose a way to invoke another tool from an idle event context. The [extension entry point](../extensions/index.ts) registers an internal tool so its `prepareLoadout` hook can obtain AFT's callable `bash_status`. It hides its own declaration from the model. The tracker verifies that both `bash` and `bash_status` come from the supported `@cortexkit/aft-pi/dist/index.js` entry point.
 
-The tracker calls the status tool directly in the current Pi session, using AFT's existing standalone binary or `subc` transport. It reads only the structured status. Its usual request uses a raw offset at the end of the stream to avoid replaying a PTY on every poll. AFT may retain a task's status longer than its output. If that request fails with `artifact_refused`, the tracker asks for an ordinary snapshot without offsets on the next eligible check. AFT may include a preview or PTY screen in that reply; the tracker ignores it. A missing output file is not a terminal status. Calling the tool directly bypasses Pi's normal tool-call hooks, makes no model request and adds no status call to the transcript. It neither acknowledges nor replaces AFT's own reminders. These contracts target Pi 1.6.1 and `@cortexkit/aft-pi` 0.68.0. Changes to the AFT npm entry point, result fields, or Pi's tool loadout API can affect compatibility.
+The tracker calls the status tool directly in the current Pi session, using AFT's existing standalone binary or `subc` transport.
+It reads only the structured status.
+Its usual request uses a raw offset at the end of the stream to avoid replaying a PTY on every poll.
+AFT may retain a task's status longer than its output.
+If that request fails with `artifact_refused`, the tracker asks for an ordinary snapshot without offsets on the next eligible check.
+AFT may include a preview or PTY screen in that reply; the tracker ignores it.
+A missing output file is not a terminal status.
+Calling the tool directly bypasses Pi's normal tool-call hooks, makes no model request and adds no status call to the transcript.
+It neither acknowledges nor replaces AFT's own reminders.
+Pi 1.6.1 and `@cortexkit/aft-pi` 0.68.0 were the original integration baseline.
+Changes to the AFT npm entry point, result fields, or Pi's tool loadout API can affect compatibility.
 
 At session shutdown the extension cancels scheduled checks and history discovery, then clears the tracked list. A status request already sent to AFT can still return. The old runtime ignores that reply.
 

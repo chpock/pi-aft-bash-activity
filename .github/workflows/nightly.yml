@@ -1,0 +1,51 @@
+name: Nightly Pi and AFT compatibility
+
+on:
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22.x'
+          package-manager-cache: false
+      - name: Install the latest Pi and AFT releases
+        env:
+          npm_config_registry: https://registry.npmjs.org/
+        run: |
+          pi_release=$(npm view --prefer-online @earendil-works/pi-coding-agent@latest version dependencies --json)
+          # Use the libraries from this Pi release, not independent dist-tags.
+          pi_specs=$(node --input-type=commonjs - "$pi_release" <<'NODE'
+          const { version, dependencies } = JSON.parse(process.argv[2]);
+          const specs = { '@earendil-works/pi-coding-agent': version };
+          for (const name of ['@earendil-works/pi-tui', '@earendil-works/pi-ai', 'typebox']) {
+            specs[name] = dependencies[name];
+          }
+          for (const [name, spec] of Object.entries(specs)) {
+            if (!spec) throw new Error(`The latest Pi release does not specify ${name}`);
+            console.log(`${name}@${spec}`);
+          }
+          NODE
+          )
+          mapfile -t pi_packages <<< "$pi_specs"
+          npm install --no-save --prefer-online --no-audit --no-fund "${pi_packages[@]}" @cortexkit/aft-pi@latest
+          node --input-type=commonjs - <<'NODE'
+          for (const name of ['@earendil-works/pi-coding-agent', '@earendil-works/pi-tui', '@cortexkit/aft-pi']) {
+            console.log(`${name}@${require(`./node_modules/${name}/package.json`).version}`);
+          }
+          NODE
+      - run: npm run typecheck
+      - run: npm test
+      - name: Check background tracking with the installed Pi and AFT
+        run: AFT_PACKAGE_DIR="$PWD/node_modules/@cortexkit/aft-pi" node --test test/aft-compat.ts
